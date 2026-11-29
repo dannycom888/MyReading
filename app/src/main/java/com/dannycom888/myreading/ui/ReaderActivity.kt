@@ -1,0 +1,757 @@
+package com.dannycom888.myreading.ui
+
+import android.app.AlertDialog
+import android.graphics.Color
+import android.graphics.Paint
+import android.net.Uri
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.ArrayAdapter
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import com.dannycom888.myreading.R
+import com.dannycom888.myreading.data.Bookmark
+import com.dannycom888.myreading.data.Progress
+import com.dannycom888.myreading.data.Store
+import com.dannycom888.myreading.model.BookFormat
+import com.dannycom888.myreading.model.Chapter
+import com.dannycom888.myreading.model.ChapterSplitter
+import com.dannycom888.myreading.model.EpubParser
+import com.dannycom888.myreading.model.LangDetect
+import com.dannycom888.myreading.model.LineMeasurer
+import com.dannycom888.myreading.model.Paginator
+import com.dannycom888.myreading.model.TextCodec
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.concurrent.thread
+
+/**
+ * TXT / EPUB text reader. Progress is a (chapterIndex, charOffset) pair —
+ * pagination is recomputed from the offset whenever font settings change,
+ * so the reading place survives every settings change.
+ */
+class ReaderActivity : BaseActivity() {
+
+    private lateinit var store: Store
+    private lateinit var pageView: TextView
+    private lateinit var statusView: TextView
+    private lateinit var menuBar: LinearLayout
+    private lateinit var slider: SeekBar
+    private lateinit var ttsBtn: TextView
+
+    private var bookUri: String = ""
+    private var bookTitle: String = ""
+    private var fullText: String = ""
+    private var chapters: List<Chapter> = emptyList()
+    private var chapter = 0
+    private var page = 0
+    private val pageCache = HashMap<Int, List<Int>>()
+    private var totalPages = -1
+    private var loaded = false
+    private var menuVisible = false
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ttsPlaying = false
+
+    private data class ThemeColors(val bg: Int, val fg: Int)
+
+    private fun themeColors(): ThemeColors = when (store.settings.theme) {
+        "white" -> ThemeColors(Color.WHITE, 0xFF222222.toInt())
+        "green" -> ThemeColors(0xFFCCE8CF.toInt(), 0xFF223322.toInt())
+        "night" -> ThemeColors(Color.BLACK, 0xFFB0B0B0.toInt())
+        // Default: pale-yellow aged book paper （淡黄色旧书）, light — not tan.
+        else -> ThemeColors(0xFFF6F0DB.toInt(), 0xFF3B2F2F.toInt())
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = Store(filesDir)
+        bookUri = intent.getStringExtra(MainActivity.EXTRA_BOOK_URI).orEmpty()
+        val book = store.books.firstOrNull { it.uriString == bookUri }
+        bookTitle = book?.title ?: getString(R.string.app_name)
+        buildUi()
+        applyBrightness()
+        loadBook()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pageView = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            gravity = Gravity.TOP or Gravity.START
+            setOnTouchListener { _, ev -> onPageTouch(ev) }
+        }
+        root.addView(pageView)
+
+        statusView = TextView(this).apply {
+            textSize = 12f
+            setPadding(dp(12), dp(3), dp(12), dp(3))
+        }
+        root.addView(statusView)
+
+        menuBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(0xEE333333.toInt())
+        }
+        slider = SeekBar(this).apply {
+            max = 1000
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) {}
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    if (fullText.isNotEmpty()) {
+                        val target = (fullText.length * (sb?.progress ?: 0) / 1000.0).toInt()
+                        gotoGlobalOffset(target)
+                    }
+                }
+            })
+        }
+        menuBar.addView(slider)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(barButton(R.string.toc) { showToc() })
+        row.addView(barButton(R.string.bookmarks) { showBookmarks() })
+        row.addView(barButton(R.string.font_a_minus) { changeFontSize(-2f) })
+        row.addView(barButton(R.string.font_a_plus) { changeFontSize(+2f) })
+        row.addView(barButton(R.string.brightness) { showBrightness() })
+        ttsBtn = barButton(R.string.tts) { toggleTts() }
+        row.addView(ttsBtn)
+        row.addView(barButton(R.string.settings) { showSettings() })
+        row.addView(barButton(R.string.exit) { finish() })
+        menuBar.addView(row)
+        root.addView(menuBar)
+        setContentView(root)
+        applyReadingStyle()
+    }
+
+    private fun barButton(resId: Int, action: () -> Unit): TextView =
+        TextView(this).apply {
+            setText(resId)
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(12), dp(10), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { action() }
+        }
+
+    // ------------------------------------------------------------------ load
+
+    private fun loadBook() {
+        thread {
+            var error: String? = null
+            try {
+                val uri = Uri.parse(bookUri)
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null) {
+                    error = getString(R.string.file_missing)
+                } else {
+                    val book = store.books.firstOrNull { it.uriString == bookUri }
+                    if (book?.format == BookFormat.EPUB) {
+                        val epub = EpubParser.parse(bytes)
+                        fullText = epub.fullText
+                        chapters = epub.chapters
+                        if (epub.title.isNotBlank()) bookTitle = epub.title
+                    } else if (book?.format == BookFormat.MOBI) {
+                        val mobi = com.dannycom888.myreading.model.MobiParser.parse(bytes)
+                        fullText = mobi.fullText
+                        chapters = ChapterSplitter.split(fullText, bookTitle)
+                        if (mobi.title.isNotBlank()) bookTitle = mobi.title
+                    } else if (book?.format == BookFormat.UMD) {
+                        val umd = com.dannycom888.myreading.model.UmdParser.parse(bytes)
+                        fullText = umd.fullText
+                        chapters = umd.chapters
+                        if (umd.title.isNotBlank()) bookTitle = umd.title
+                    } else {
+                        fullText = TextCodec.normalize(TextCodec.decode(bytes))
+                        chapters = ChapterSplitter.split(fullText, bookTitle)
+                    }
+                }
+            } catch (e: com.dannycom888.myreading.model.MobiDrmException) {
+                error = getString(R.string.drm_protected)
+            } catch (e: com.dannycom888.myreading.model.ComicUmdException) {
+                error = getString(R.string.comic_umd_unsupported)
+            } catch (e: Exception) {
+                error = getString(R.string.load_fail)
+            }
+            runOnUiThread {
+                if (error != null) {
+                    Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+                    finish()
+                    return@runOnUiThread
+                }
+                val saved = store.progress[bookUri]
+                chapter = (saved?.chapterIndex ?: 0).coerceIn(0, maxOf(0, chapters.size - 1))
+                loaded = true
+                pageView.post {
+                    repaginate()
+                    val local = ((saved?.charOffset ?: 0) - chapters[chapter].start)
+                        .coerceIn(0, chapterLength())
+                    page = paginator().pageIndexForOffset(pageStarts(chapter), local)
+                    showPage()
+                    computeTotalPages()
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ pagination
+
+    private fun chapterText(): String {
+        val ch = chapters[chapter]
+        return fullText.substring(ch.start, ch.end)
+    }
+
+    private fun chapterLength(): Int {
+        val ch = chapters[chapter]
+        return ch.end - ch.start
+    }
+
+    private fun paint(): Paint {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.typeface = Fonts.body(this, store.settings.useKaiFont)
+        p.textSize = store.settings.fontSizeSp * resources.displayMetrics.scaledDensity
+        return p
+    }
+
+    private fun paginator(): Paginator {
+        val p = paint()
+        val measurer = LineMeasurer { text, s, e -> p.measureText(text, s, e) }
+        val width = (pageView.width - pageView.paddingLeft - pageView.paddingRight).toFloat()
+            .coerceAtLeast(50f)
+        val fm = p.fontMetrics
+        val lineHeight = ((fm.descent - fm.ascent + fm.leading) * store.settings.lineSpacing)
+            .toInt().coerceAtLeast(1)
+        val availHeight = (pageView.height - pageView.paddingTop - pageView.paddingBottom)
+            .coerceAtLeast(lineHeight)
+        return Paginator(measurer, width, (availHeight / lineHeight).coerceAtLeast(1))
+    }
+
+    private fun pageStarts(ch: Int): List<Int> =
+        pageCache.getOrPut(ch) {
+            val c = chapters[ch]
+            paginator().pageStarts(fullText.substring(c.start, c.end))
+        }
+
+    private fun repaginate() {
+        pageCache.clear()
+        totalPages = -1
+    }
+
+    private fun computeTotalPages() {
+        val snapshotChapters = chapters
+        val snapshotText = fullText
+        thread {
+            var total = 0
+            val pag = paginator()
+            for (c in snapshotChapters) {
+                total += pag.pageStarts(snapshotText.substring(c.start, c.end)).size
+            }
+            runOnUiThread {
+                if (loaded && chapters === snapshotChapters) {
+                    totalPages = total
+                    updateStatus()
+                }
+            }
+        }
+    }
+
+    private fun globalOffset(): Int {
+        if (chapters.isEmpty()) return 0
+        val starts = pageStarts(chapter)
+        val local = starts.getOrElse(page) { 0 }
+        return chapters[chapter].start + local
+    }
+
+    private fun gotoGlobalOffset(target: Int) {
+        val t = target.coerceIn(0, maxOf(0, fullText.length - 1))
+        var idx = chapters.indexOfLast { it.start <= t }
+        if (idx < 0) idx = 0
+        chapter = idx
+        val local = t - chapters[chapter].start
+        page = paginator().pageIndexForOffset(pageStarts(chapter), local)
+        showPage()
+    }
+
+    // ---------------------------------------------------------------- display
+
+    /** Subtle aged-paper grain tile for the default pale-yellow theme. */
+    @Volatile
+    private var paperBmp: android.graphics.Bitmap? = null
+
+    private fun paperBitmap(): android.graphics.Bitmap {
+        paperBmp?.let { return it }
+        val size = 256
+        val bmp = android.graphics.Bitmap.createBitmap(
+            size, size, android.graphics.Bitmap.Config.ARGB_8888
+        )
+        val canvas = android.graphics.Canvas(bmp)
+        canvas.drawColor(0xFFF6F0DB.toInt())
+        val rnd = java.util.Random(7)
+        val dot = Paint().apply { color = 0x18B8A888.toInt() }
+        repeat(260) {
+            canvas.drawCircle(rnd.nextFloat() * size, rnd.nextFloat() * size, rnd.nextFloat() * 1.6f + 0.4f, dot)
+        }
+        val fibre = Paint().apply { color = 0x10A89878.toInt(); strokeWidth = 1f }
+        repeat(26) {
+            val x = rnd.nextFloat() * size
+            val y = rnd.nextFloat() * size
+            canvas.drawLine(x, y, x + rnd.nextFloat() * 14 - 7, y + rnd.nextFloat() * 3, fibre)
+        }
+        paperBmp = bmp
+        return bmp
+    }
+
+    private fun applyReadingStyle() {
+        val colors = themeColors()
+        val s = store.settings
+        if (s.theme == "beige") {
+            pageView.background = android.graphics.drawable.BitmapDrawable(
+                resources, paperBitmap()
+            )
+        } else {
+            pageView.setBackgroundColor(colors.bg)
+        }
+        pageView.setTextColor(colors.fg)
+        statusView.setBackgroundColor(colors.bg)
+        statusView.setTextColor(colors.fg)
+        pageView.typeface = Fonts.body(this, s.useKaiFont)
+        pageView.textSize = s.fontSizeSp
+        pageView.setLineSpacing(0f, s.lineSpacing)
+        pageView.setPadding(dp(s.marginDp), dp(12), dp(s.marginDp), dp(12))
+    }
+
+    private fun showPage() {
+        if (!loaded || chapters.isEmpty()) return
+        val starts = pageStarts(chapter)
+        page = page.coerceIn(0, starts.size - 1)
+        val startLocal = starts[page]
+        val endLocal = if (page + 1 < starts.size) starts[page + 1] else chapterLength()
+        pageView.text = chapterText().substring(
+            startLocal.coerceIn(0, chapterLength()),
+            endLocal.coerceIn(startLocal, chapterLength())
+        )
+        pageView.scrollTo(0, 0)
+        updateStatus()
+        saveProgress()
+    }
+
+    private fun updateStatus() {
+        if (!loaded || chapters.isEmpty()) return
+        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val pct = if (fullText.isEmpty()) 0.0 else globalOffset() * 100.0 / fullText.length
+        val total = if (totalPages > 0) totalPages else pageStarts(chapter).size
+        statusView.text = "%s   %s (%d/%d)   %.2f%%".format(
+            time, chapters[chapter].title, page + 1, total, pct
+        )
+        slider.progress = (pct * 10).toInt().coerceIn(0, 1000)
+    }
+
+    private fun saveProgress() {
+        if (!loaded || fullText.isEmpty()) return
+        val pct = globalOffset() * 100.0 / fullText.length
+        store.progress[bookUri] = Progress(
+            chapterIndex = chapter,
+            charOffset = globalOffset(),
+            percent = pct,
+        )
+        store.saveProgress()
+    }
+
+    // ------------------------------------------------------------------ touch
+
+    private var downX = 0f
+    private var downY = 0f
+    private var downTime = 0L
+
+    private fun onPageTouch(ev: MotionEvent): Boolean {
+        when (ev.action) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x; downY = ev.y; downTime = System.currentTimeMillis()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                val dt = System.currentTimeMillis() - downTime
+                if (kotlin.math.abs(dx) > dp(48) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5) {
+                    if (dx < 0) turnPage(1) else turnPage(-1)
+                } else if (kotlin.math.abs(dx) < dp(12) && kotlin.math.abs(dy) < dp(12) && dt < 400) {
+                    val w = pageView.width
+                    when {
+                        ev.x < w / 3 -> turnPage(-1)
+                        ev.x > w * 2 / 3 -> turnPage(1)
+                        else -> toggleMenu()
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun toggleMenu() {
+        menuVisible = !menuVisible
+        menuBar.visibility = if (menuVisible) View.VISIBLE else View.GONE
+    }
+
+    private fun turnPage(dir: Int) {
+        stopTts()
+        val starts = pageStarts(chapter)
+        var p = page + dir
+        var ch = chapter
+        if (p >= starts.size) {
+            if (ch + 1 < chapters.size) {
+                ch++; p = 0
+            } else return
+        } else if (p < 0) {
+            if (ch - 1 >= 0) {
+                ch--
+                p = pageStarts(ch).size - 1
+            } else return
+        }
+        chapter = ch
+        page = p
+        showPage()
+    }
+
+    // ---------------------------------------------------------------- dialogs
+
+    private fun changeFontSize(delta: Float) {
+        store.settings.fontSizeSp = (store.settings.fontSizeSp + delta).coerceIn(12f, 36f)
+        store.saveSettings()
+        applyReadingStyle()
+        val keep = globalOffset()
+        repaginate()
+        gotoGlobalOffset(keep)
+        computeTotalPages()
+    }
+
+    private fun showToc() {
+        val titles = chapters.map { it.title }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.toc)
+            .setItems(titles) { _, which ->
+                chapter = which
+                page = 0
+                showPage()
+            }
+            .show()
+    }
+
+    private fun showBookmarks() {
+        val list = ListView(this)
+        val mine = store.bookmarksOf(bookUri).sortedByDescending { it.createdAt }
+        val labels = mine.map { b ->
+            "%s  %.1f%%\n%s".format(b.chapterTitle, b.percent, b.snippet.take(40))
+        }
+        list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+        list.setOnItemClickListener { _, _, pos, _ ->
+            gotoGlobalOffset(mine[pos].charOffset)
+        }
+        list.setOnItemLongClickListener { _, _, pos, _ ->
+            AlertDialog.Builder(this)
+                .setMessage(R.string.delete_bookmark_q)
+                .setPositiveButton(R.string.ok) { _, _ ->
+                    store.bookmarks.remove(mine[pos])
+                    store.saveBookmarks()
+                    Toast.makeText(this, R.string.bookmark_deleted, Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+            true
+        }
+        val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val add = TextView(this).apply {
+            setText(R.string.add_bookmark)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, dp(14))
+            setOnClickListener {
+                val offset = globalOffset()
+                val pct = if (fullText.isEmpty()) 0.0 else offset * 100.0 / fullText.length
+                val snippet = fullText.substring(offset, minOf(fullText.length, offset + 60))
+                    .replace("\n", " ")
+                store.bookmarks.add(
+                    Bookmark(
+                        bookId = bookUri,
+                        chapterIndex = chapter,
+                        charOffset = offset,
+                        pdfPage = 0,
+                        chapterTitle = chapters.getOrNull(chapter)?.title ?: "",
+                        snippet = snippet,
+                        percent = pct,
+                        createdAt = System.currentTimeMillis(),
+                    )
+                )
+                store.saveBookmarks()
+                Toast.makeText(this@ReaderActivity, R.string.bookmark_added, Toast.LENGTH_SHORT).show()
+            }
+        }
+        container.addView(add)
+        if (mine.isEmpty()) {
+            container.addView(TextView(this).apply {
+                setText(R.string.no_bookmarks)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(16))
+            })
+        } else {
+            container.addView(list)
+        }
+        AlertDialog.Builder(this).setTitle(R.string.bookmarks).setView(container)
+            .setPositiveButton(R.string.ok, null).show()
+    }
+
+    private fun showBrightness() {
+        val seek = SeekBar(this).apply {
+            max = 100
+            progress = if (store.settings.brightness < 0) 50
+            else (store.settings.brightness * 100).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        store.settings.brightness = v / 100f
+                        applyBrightness()
+                    }
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    store.saveSettings()
+                }
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.brightness)
+            .setView(seek)
+            .setNeutralButton(R.string.follow_system) { _, _ ->
+                store.settings.brightness = -1f
+                store.saveSettings()
+                applyBrightness()
+            }
+            .setPositiveButton(R.string.ok, null)
+            .show()
+    }
+
+    private fun applyBrightness() {
+        val lp = window.attributes
+        lp.screenBrightness = if (store.settings.brightness < 0) {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        } else store.settings.brightness
+        window.attributes = lp
+    }
+
+    private fun showSettings() {
+        val s = store.settings
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        container.addView(TextView(this).apply { setText(R.string.setting_font); textSize = 15f })
+        val fontGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val rbKai = RadioButton(this).apply { setText(R.string.font_kai); id = 1 }
+        val rbSys = RadioButton(this).apply { setText(R.string.font_system); id = 2 }
+        fontGroup.addView(rbKai); fontGroup.addView(rbSys)
+        fontGroup.check(if (s.useKaiFont) 1 else 2)
+        fontGroup.setOnCheckedChangeListener { _, id ->
+            s.useKaiFont = id == 1
+            store.saveSettings()
+            applyReadingStyle()
+            val keep = globalOffset()
+            repaginate()
+            gotoGlobalOffset(keep)
+            computeTotalPages()
+        }
+        container.addView(fontGroup)
+
+        container.addView(TextView(this).apply {
+            text = getString(R.string.setting_line_spacing) + "  " + s.lineSpacing
+            textSize = 15f
+            setPadding(0, dp(12), 0, 0)
+        })
+        container.addView(SeekBar(this).apply {
+            max = 10
+            progress = ((s.lineSpacing - 1.0f) * 10).toInt().coerceIn(0, 10)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        s.lineSpacing = 1.0f + v / 10f
+                        store.saveSettings()
+                        applyReadingStyle()
+                        val keep = globalOffset()
+                        repaginate()
+                        gotoGlobalOffset(keep)
+                        computeTotalPages()
+                    }
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        })
+
+        container.addView(TextView(this).apply {
+            setText(R.string.setting_margin)
+            textSize = 15f
+            setPadding(0, dp(12), 0, 0)
+        })
+        container.addView(SeekBar(this).apply {
+            max = 40
+            progress = (s.marginDp - 8).coerceIn(0, 40)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        s.marginDp = 8 + v
+                        store.saveSettings()
+                        applyReadingStyle()
+                        pageView.post {
+                            val keep = globalOffset()
+                            repaginate()
+                            gotoGlobalOffset(keep)
+                            computeTotalPages()
+                        }
+                    }
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        })
+
+        container.addView(TextView(this).apply {
+            setText(R.string.setting_theme)
+            textSize = 15f
+            setPadding(0, dp(12), 0, 0)
+        })
+        val themeGroup = RadioGroup(this)
+        val themes = listOf(
+            "beige" to R.string.theme_beige,
+            "white" to R.string.theme_white,
+            "green" to R.string.theme_green,
+            "night" to R.string.theme_night,
+        )
+        themes.forEachIndexed { i, (key, label) ->
+            themeGroup.addView(RadioButton(this).apply {
+                setText(label)
+                id = 100 + i
+                tag = key
+            })
+        }
+        val currentIdx = themes.indexOfFirst { it.first == s.theme }.coerceAtLeast(0)
+        themeGroup.check(100 + currentIdx)
+        themeGroup.setOnCheckedChangeListener { group, id ->
+            val key = group.findViewById<RadioButton>(id)?.tag as? String ?: return@setOnCheckedChangeListener
+            s.theme = key
+            store.saveSettings()
+            applyReadingStyle()
+            showPage()
+        }
+        container.addView(themeGroup)
+
+        AlertDialog.Builder(this).setTitle(R.string.settings).setView(container)
+            .setPositiveButton(R.string.ok, null).show()
+    }
+
+    // -------------------------------------------------------------------- TTS
+
+    private fun toggleTts() {
+        if (ttsPlaying) {
+            stopTts()
+            return
+        }
+        if (tts == null) {
+            tts = TextToSpeech(this) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    setupTts()
+                    speakCurrentPage()
+                } else {
+                    Toast.makeText(this, R.string.tts_no_engine, Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else if (ttsReady) {
+            speakCurrentPage()
+        }
+    }
+
+    private fun setupTts() {
+        val sample = fullText.take(2000)
+        val locale = if (LangDetect.isChineseDominant(sample)) Locale.CHINESE else Locale.ENGLISH
+        val result = tts?.setLanguage(locale)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts?.setLanguage(Locale.getDefault())
+        }
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                if (!ttsPlaying || isFinishing) return
+                runOnUiThread {
+                    if (!ttsPlaying) return@runOnUiThread
+                    val starts = pageStarts(chapter)
+                    when {
+                        page + 1 < starts.size -> {
+                            page++; showPage(); speakCurrentPage()
+                        }
+                        chapter + 1 < chapters.size -> {
+                            chapter++; page = 0; showPage(); speakCurrentPage()
+                        }
+                        else -> stopTts()
+                    }
+                }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                runOnUiThread { stopTts() }
+            }
+        })
+    }
+
+    private fun speakCurrentPage() {
+        val engine = tts ?: return
+        val text = pageView.text?.toString()?.trim().orEmpty()
+        if (text.isBlank()) return
+        ttsPlaying = true
+        ttsBtn.setText(R.string.tts_stop)
+        val params = Bundle()
+        params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "page")
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "page")
+    }
+
+    private fun stopTts() {
+        if (!ttsPlaying && tts == null) return
+        ttsPlaying = false
+        tts?.stop()
+        if (::ttsBtn.isInitialized) ttsBtn.setText(R.string.tts)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopTts()
+        saveProgress()
+    }
+
+    override fun onDestroy() {
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        super.onDestroy()
+    }
+}

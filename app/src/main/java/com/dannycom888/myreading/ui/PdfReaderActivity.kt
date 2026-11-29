@@ -1,0 +1,336 @@
+package com.dannycom888.myreading.ui
+
+import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
+import com.dannycom888.myreading.R
+import com.dannycom888.myreading.data.Bookmark
+import com.dannycom888.myreading.data.Progress
+import com.dannycom888.myreading.data.Store
+import kotlin.concurrent.thread
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * PDF reader on android.graphics.pdf.PdfRenderer only. Fixed layout:
+ * font/theme settings do not apply; no TTS. Progress and bookmarks are
+ * page numbers. Pinch / double-tap zoom, tap sides to turn pages when
+ * not zoomed.
+ */
+class PdfReaderActivity : BaseActivity() {
+
+    private lateinit var store: Store
+    private lateinit var image: ImageView
+    private lateinit var statusView: TextView
+
+    private var bookUri: String = ""
+    private var pfd: ParcelFileDescriptor? = null
+    private var renderer: PdfRenderer? = null
+    private var pageCount = 0
+    private var page = 0
+
+    private val matrix = Matrix()
+    private var fitScale = 1f
+    private var zoom = 1f // relative to fit
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = Store(filesDir)
+        bookUri = intent.getStringExtra(MainActivity.EXTRA_BOOK_URI).orEmpty()
+        buildUi()
+        thread {
+            var ok = false
+            try {
+                pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
+                val r = pfd?.let { PdfRenderer(it) }
+                renderer = r
+                pageCount = r?.pageCount ?: 0
+                ok = pageCount > 0
+            } catch (e: Exception) {
+                ok = false
+            }
+            runOnUiThread {
+                if (!ok) {
+                    Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
+                    finish()
+                    return@runOnUiThread
+                }
+                page = (store.progress[bookUri]?.pdfPage ?: 0).coerceIn(0, pageCount - 1)
+                image.post { renderPage() }
+            }
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+        }
+        image = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            scaleType = ImageView.ScaleType.MATRIX
+            setOnTouchListener { _, ev -> onImageTouch(ev) }
+        }
+        root.addView(image)
+        statusView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xFF333333.toInt())
+            textSize = 12f
+            setPadding(dp(12), dp(3), dp(12), dp(3))
+        }
+        root.addView(statusView)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(0xEE333333.toInt())
+        }
+        row.addView(barButton("‹") { turnPage(-1) })
+        row.addView(barButton(R.string.bookmarks) { showBookmarks() })
+        row.addView(barButton(R.string.add_bookmark) { addBookmark() })
+        row.addView(barButton(R.string.exit) { finish() })
+        row.addView(barButton("›") { turnPage(1) })
+        root.addView(row)
+        setContentView(root)
+    }
+
+    private fun barButton(resId: Int, action: () -> Unit): TextView =
+        TextView(this).apply {
+            setText(resId)
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { action() }
+        }
+
+    private fun barButton(text: String, action: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { action() }
+        }
+
+    private fun renderPage() {
+        val r = renderer ?: return
+        if (page !in 0 until pageCount) return
+        r.openPage(page).use { pdfPage ->
+            val viewW = image.width.coerceAtLeast(1)
+            val targetW = min(viewW * 2, 1800)
+            val scale = targetW.toFloat() / pdfPage.width
+            val bmp = Bitmap.createBitmap(
+                targetW, (pdfPage.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888
+            )
+            bmp.eraseColor(Color.WHITE)
+            pdfPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            image.setImageBitmap(bmp)
+            resetMatrix(bmp.width, bmp.height)
+        }
+        updateStatus()
+        saveProgress()
+    }
+
+    private fun resetMatrix(bmpW: Int, bmpH: Int) {
+        val viewW = image.width.toFloat().coerceAtLeast(1f)
+        val viewH = image.height.toFloat().coerceAtLeast(1f)
+        fitScale = min(viewW / bmpW, viewH / bmpH)
+        zoom = 1f
+        matrix.reset()
+        matrix.postScale(fitScale, fitScale)
+        matrix.postTranslate((viewW - bmpW * fitScale) / 2f, (viewH - bmpH * fitScale) / 2f)
+        image.imageMatrix = matrix
+    }
+
+    private fun updateStatus() {
+        val pct = if (pageCount == 0) 0.0 else (page + 1) * 100.0 / pageCount
+        statusView.text = "%s   %.1f%%".format(getString(R.string.page_label, page + 1, pageCount), pct)
+    }
+
+    private fun saveProgress() {
+        if (pageCount == 0) return
+        store.progress[bookUri] = Progress(
+            pdfPage = page,
+            percent = (page + 1) * 100.0 / pageCount,
+        )
+        store.saveProgress()
+    }
+
+    private fun turnPage(dir: Int) {
+        val target = page + dir
+        if (target !in 0 until pageCount) return
+        page = target
+        renderPage()
+    }
+
+    // ------------------------------------------------------------ zoom / touch
+
+    private val scaleDetector by lazy {
+        ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                zoom = (zoom * detector.scaleFactor).coerceIn(1f, 4f)
+                applyZoom(detector.focusX, detector.focusY, detector.scaleFactor)
+                return true
+            }
+        })
+    }
+
+    private val gestureDetector by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (zoom > 1.01f) {
+                    image.drawable?.let { resetMatrix(it.intrinsicWidth, it.intrinsicHeight) }
+                } else {
+                    zoom = 2.2f
+                    applyZoom(e.x, e.y, 2.2f)
+                }
+                return true
+            }
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (zoom <= 1.01f) {
+                    val w = image.width
+                    when {
+                        e.x < w / 3 -> turnPage(-1)
+                        e.x > w * 2 / 3 -> turnPage(1)
+                    }
+                }
+                return true
+            }
+        })
+    }
+
+    private fun applyZoom(focusX: Float, focusY: Float, factor: Float) {
+        // Recompute the matrix around the fit transform with a zoom factor.
+        val d = image.drawable ?: return
+        val viewW = image.width.toFloat()
+        val viewH = image.height.toFloat()
+        val baseScale = fitScale * zoom
+        // Keep the focus point stable approximately by scaling about it
+        // from the current matrix.
+        matrix.postScale(factor, factor, focusX, focusY)
+        // Clamp absurd drift: if zoom is back to 1, snap to fit.
+        if (zoom <= 1.001f) {
+            resetMatrix(d.intrinsicWidth, d.intrinsicHeight)
+            return
+        }
+        image.imageMatrix = matrix
+        @Suppress("UNUSED_EXPRESSION") viewW
+        @Suppress("UNUSED_EXPRESSION") viewH
+        @Suppress("UNUSED_EXPRESSION") baseScale
+    }
+
+    private fun onImageTouch(ev: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(ev)
+        gestureDetector.onTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                lastTouchX = ev.x; lastTouchY = ev.y
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (zoom > 1.01f && ev.pointerCount == 1 && !scaleDetector.isInProgress) {
+                    matrix.postTranslate(ev.x - lastTouchX, ev.y - lastTouchY)
+                    image.imageMatrix = matrix
+                }
+                lastTouchX = ev.x; lastTouchY = ev.y
+            }
+        }
+        return true
+    }
+
+    // --------------------------------------------------------------- bookmarks
+
+    private fun addBookmark() {
+        val label = getString(R.string.page_label, page + 1, pageCount)
+        store.bookmarks.add(
+            Bookmark(
+                bookId = bookUri,
+                chapterIndex = 0,
+                charOffset = 0,
+                pdfPage = page,
+                chapterTitle = label,
+                snippet = "",
+                percent = if (pageCount == 0) 0.0 else (page + 1) * 100.0 / pageCount,
+                createdAt = System.currentTimeMillis(),
+            )
+        )
+        store.saveBookmarks()
+        Toast.makeText(this, R.string.bookmark_added, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showBookmarks() {
+        val mine = store.bookmarksOf(bookUri).sortedBy { it.pdfPage }
+        if (mine.isEmpty()) {
+            Toast.makeText(this, R.string.no_bookmarks, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val list = ListView(this)
+        list.adapter = ArrayAdapter(
+            this, android.R.layout.simple_list_item_1,
+            mine.map { "%s  %.1f%%".format(it.chapterTitle, it.percent) }
+        )
+        list.setOnItemClickListener { _, _, pos, _ ->
+            page = mine[pos].pdfPage.coerceIn(0, pageCount - 1)
+            renderPage()
+        }
+        list.setOnItemLongClickListener { _, _, pos, _ ->
+            AlertDialog.Builder(this)
+                .setMessage(R.string.delete_bookmark_q)
+                .setPositiveButton(R.string.ok) { _, _ ->
+                    store.bookmarks.remove(mine[pos])
+                    store.saveBookmarks()
+                    Toast.makeText(this, R.string.bookmark_deleted, Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+            true
+        }
+        AlertDialog.Builder(this).setTitle(R.string.bookmarks).setView(list)
+            .setPositiveButton(R.string.ok, null).show()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveProgress()
+    }
+
+    override fun onDestroy() {
+        try {
+            renderer?.close()
+        } catch (e: Exception) {
+        }
+        try {
+            pfd?.close()
+        } catch (e: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    @Suppress("UNUSED")
+    private fun maxZoomGuard(): Float = max(zoom, 1f)
+}

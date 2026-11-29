@@ -1,0 +1,179 @@
+package com.dannycom888.myreading.data
+
+import com.dannycom888.myreading.model.BookEntry
+import com.dannycom888.myreading.model.BookFormat
+import java.io.File
+import java.net.URLDecoder
+import java.net.URLEncoder
+
+data class Progress(
+    val chapterIndex: Int = 0,
+    val charOffset: Int = 0,
+    val pdfPage: Int = 0,
+    val percent: Double = 0.0,
+)
+
+data class Bookmark(
+    val bookId: String,
+    val chapterIndex: Int,
+    val charOffset: Int,
+    val pdfPage: Int,
+    val chapterTitle: String,
+    val snippet: String,
+    val percent: Double,
+    val createdAt: Long,
+)
+
+data class Settings(
+    var lang: String = "zh",
+    var rootUri: String = "",
+    var useKaiFont: Boolean = true,
+    var fontSizeSp: Float = 20f,
+    var lineSpacing: Float = 1.5f,
+    var marginDp: Int = 20,
+    var theme: String = "beige",
+    var brightness: Float = -1f, // -1 = follow system
+)
+
+/**
+ * All app-owned state (library index, progress, bookmarks, settings) in
+ * plain line-based files under filesDir. Book files themselves are never
+ * touched — only their SAF URIs are remembered.
+ */
+class Store(private val dir: File) {
+
+    var settings: Settings = Settings()
+        private set
+    var books: List<BookEntry> = emptyList()
+        private set
+    val removed: MutableSet<String> = LinkedHashSet()
+    val progress: MutableMap<String, Progress> = LinkedHashMap()
+    val bookmarks: MutableList<Bookmark> = ArrayList()
+
+    init {
+        dir.mkdirs()
+        load()
+    }
+
+    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+    private fun dec(s: String): String = URLDecoder.decode(s, "UTF-8")
+
+    private fun readLines(name: String): List<String> {
+        val f = File(dir, name)
+        if (!f.exists()) return emptyList()
+        return f.readLines(Charsets.UTF_8).filter { it.isNotEmpty() }
+    }
+
+    private fun writeLines(name: String, lines: List<String>) {
+        val tmp = File(dir, "$name.tmp")
+        tmp.writeText(lines.joinToString("\n"), Charsets.UTF_8)
+        tmp.renameTo(File(dir, name))
+    }
+
+    fun load() {
+        readLines("settings.txt").forEach { line ->
+            val p = line.split("\t", limit = 2)
+            if (p.size == 2) when (p[0]) {
+                "lang" -> settings.lang = p[1]
+                "rootUri" -> settings.rootUri = dec(p[1])
+                "useKaiFont" -> settings.useKaiFont = p[1] == "1"
+                "fontSizeSp" -> settings.fontSizeSp = p[1].toFloatOrNull() ?: 20f
+                "lineSpacing" -> settings.lineSpacing = p[1].toFloatOrNull() ?: 1.5f
+                "marginDp" -> settings.marginDp = p[1].toIntOrNull() ?: 20
+                "theme" -> settings.theme = p[1]
+                "brightness" -> settings.brightness = p[1].toFloatOrNull() ?: -1f
+            }
+        }
+        books = readLines("library.txt").mapNotNull { line ->
+            val p = line.split("\t")
+            if (p.size < 6) null else try {
+                BookEntry(
+                    uriString = dec(p[0]),
+                    title = dec(p[1]),
+                    format = BookFormat.valueOf(p[2]),
+                    folder = dec(p[3]),
+                    size = p[4].toLongOrNull() ?: 0,
+                    lastModified = p[5].toLongOrNull() ?: 0,
+                )
+            } catch (e: Exception) {
+                null
+            }
+        }
+        removed.clear()
+        removed.addAll(readLines("removed.txt").map { dec(it) })
+        progress.clear()
+        readLines("progress.txt").forEach { line ->
+            val p = line.split("\t")
+            if (p.size >= 5) progress[dec(p[0])] = Progress(
+                chapterIndex = p[1].toIntOrNull() ?: 0,
+                charOffset = p[2].toIntOrNull() ?: 0,
+                pdfPage = p[3].toIntOrNull() ?: 0,
+                percent = p[4].toDoubleOrNull() ?: 0.0,
+            )
+        }
+        bookmarks.clear()
+        readLines("bookmarks.txt").forEach { line ->
+            val p = line.split("\t")
+            if (p.size >= 8) bookmarks.add(
+                Bookmark(
+                    bookId = dec(p[0]),
+                    chapterIndex = p[1].toIntOrNull() ?: 0,
+                    charOffset = p[2].toIntOrNull() ?: 0,
+                    pdfPage = p[3].toIntOrNull() ?: 0,
+                    chapterTitle = dec(p[4]),
+                    snippet = dec(p[5]),
+                    percent = p[6].toDoubleOrNull() ?: 0.0,
+                    createdAt = p[7].toLongOrNull() ?: 0,
+                )
+            )
+        }
+    }
+
+    fun saveSettings() {
+        val s = settings
+        writeLines(
+            "settings.txt",
+            listOf(
+                "lang\t${s.lang}",
+                "rootUri\t${enc(s.rootUri)}",
+                "useKaiFont\t${if (s.useKaiFont) "1" else "0"}",
+                "fontSizeSp\t${s.fontSizeSp}",
+                "lineSpacing\t${s.lineSpacing}",
+                "marginDp\t${s.marginDp}",
+                "theme\t${s.theme}",
+                "brightness\t${s.brightness}",
+            )
+        )
+    }
+
+    fun saveLibrary() {
+        writeLines("library.txt", books.map { b ->
+            listOf(enc(b.uriString), enc(b.title), b.format.name, enc(b.folder), b.size.toString(), b.lastModified.toString())
+                .joinToString("\t")
+        })
+        writeLines("removed.txt", removed.map { enc(it) })
+    }
+
+    fun setBooks(list: List<BookEntry>) {
+        books = list
+        saveLibrary()
+    }
+
+    fun saveProgress() {
+        writeLines("progress.txt", progress.map { (id, p) ->
+            listOf(enc(id), p.chapterIndex.toString(), p.charOffset.toString(), p.pdfPage.toString(), p.percent.toString())
+                .joinToString("\t")
+        })
+    }
+
+    fun saveBookmarks() {
+        writeLines("bookmarks.txt", bookmarks.map { b ->
+            listOf(
+                enc(b.bookId), b.chapterIndex.toString(), b.charOffset.toString(), b.pdfPage.toString(),
+                enc(b.chapterTitle), enc(b.snippet), b.percent.toString(), b.createdAt.toString()
+            ).joinToString("\t")
+        })
+    }
+
+    fun bookmarksOf(bookId: String): List<Bookmark> = bookmarks.filter { it.bookId == bookId }
+}
