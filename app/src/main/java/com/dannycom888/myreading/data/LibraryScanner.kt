@@ -14,16 +14,24 @@ import com.dannycom888.myreading.model.BookEntry
 object LibraryScanner {
 
     fun scan(context: Context, rootUri: Uri, removed: Set<String>): List<BookEntry> {
-        val root = DocumentFile.fromTreeUri(context, rootUri) ?: return emptyList()
+        val root = try {
+            DocumentFile.fromTreeUri(context, rootUri)
+        } catch (t: Throwable) {
+            null
+        } ?: return emptyList()
         val out = ArrayList<BookEntry>()
-        walk(root, "", out, removed)
+        try {
+            walk(root, "", out, removed)
+        } catch (t: Throwable) {
+            // Return whatever was collected before the failure.
+        }
         return out.sortedWith(compareBy({ it.folder }, { it.title.lowercase() }))
     }
 
     private fun walk(dir: DocumentFile, folder: String, out: MutableList<BookEntry>, removed: Set<String>) {
         val children = try {
             dir.listFiles()
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             return
         }
         for (child in children) {
@@ -48,7 +56,7 @@ object LibraryScanner {
                         )
                     )
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 // One unreadable entry must not kill the whole scan.
             }
         }

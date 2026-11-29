@@ -39,6 +39,8 @@ class ComicUmdException : Exception("comic UMD not supported")
  */
 object UmdParser {
 
+    private const val MAX_TOTAL_INFLATED = 128 * 1024 * 1024
+
     private const val BLOCK_HEADER = 0x01
     private const val BLOCK_TITLE = 0x02
     private const val BLOCK_AUTHOR = 0x03
@@ -88,14 +90,16 @@ object UmdParser {
         val cover = blocks.byType[BLOCK_COVER]?.firstOrNull()
 
         // Content: zlib chunks, each prefixed by its compressed length.
+        // Total inflated text is capped so a hostile file cannot OOM us.
         val rawOut = ByteArrayOutputStream()
-        for (block in blocks.byType[BLOCK_CONTENT].orEmpty()) {
+        content@ for (block in blocks.byType[BLOCK_CONTENT].orEmpty()) {
             var p = 0
             while (p + 4 <= block.size) {
                 val compLen = le32(block, p)
                 p += 4
                 if (compLen <= 0 || p + compLen > block.size) break
                 rawOut.write(inflate(block, p, compLen))
+                if (rawOut.size() > MAX_TOTAL_INFLATED) break@content
                 p += compLen
             }
         }
@@ -151,10 +155,13 @@ object UmdParser {
     fun extractCover(data: ByteArray): ByteArray? {
         return try {
             readBlocks(data).byType[BLOCK_COVER]?.firstOrNull()
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             null
         }
     }
+
+    /** Decompression-bomb guard for a single zlib chunk. */
+    private const val MAX_CHUNK_INFLATED = 16 * 1024 * 1024
 
     private fun inflate(data: ByteArray, offset: Int, length: Int): ByteArray {
         val inflater = Inflater()
@@ -163,9 +170,14 @@ object UmdParser {
         val buf = ByteArray(8192)
         try {
             while (!inflater.finished()) {
-                val n = inflater.inflate(buf)
+                val n = try {
+                    inflater.inflate(buf)
+                } catch (e: java.util.zip.DataFormatException) {
+                    break // corrupt chunk: keep what was inflated so far
+                }
                 if (n == 0) break
                 out.write(buf, 0, n)
+                if (out.size() > MAX_CHUNK_INFLATED) break
             }
         } finally {
             inflater.end()

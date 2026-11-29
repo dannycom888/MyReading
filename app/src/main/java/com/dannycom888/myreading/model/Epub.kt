@@ -105,6 +105,14 @@ object EpubParser {
 
     /** Cover image bytes only — cheap path used by the shelf (no text parse). */
     fun extractCover(epubBytes: ByteArray): ByteArray? {
+        return try {
+            extractCoverOrNull(epubBytes)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun extractCoverOrNull(epubBytes: ByteArray): ByteArray? {
         val entries = unzip(epubBytes)
         val container = entries["META-INF/container.xml"]?.let { String(it, Charsets.UTF_8) } ?: return null
         val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""").find(container)?.groupValues?.get(1) ?: return null
@@ -179,14 +187,47 @@ object EpubParser {
         return parts.joinToString("/")
     }
 
+    /** Per-entry and total caps: a zip bomb must not OOM the shelf. */
+    private const val MAX_ENTRY_BYTES = 64 * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 256 * 1024 * 1024
+
+    /**
+     * Unzip with size caps. A corrupt/truncated stream yields the
+     * entries read so far instead of throwing — callers treat a
+     * missing container/OPF as "not a readable epub".
+     */
     fun unzip(bytes: ByteArray): Map<String, ByteArray> {
         val out = LinkedHashMap<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
-            while (true) {
-                val e = zis.nextEntry ?: break
-                if (!e.isDirectory) out[e.name] = zis.readBytes()
-                zis.closeEntry()
+        var total = 0L
+        try {
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val e = zis.nextEntry ?: break
+                    if (!e.isDirectory) {
+                        val sink = java.io.ByteArrayOutputStream()
+                        var entrySize = 0L
+                        var oversized = false
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n < 0) break
+                            entrySize += n
+                            if (entrySize > MAX_ENTRY_BYTES || total + entrySize > MAX_TOTAL_BYTES) {
+                                oversized = true
+                                break
+                            }
+                            sink.write(buf, 0, n)
+                        }
+                        if (!oversized) {
+                            out[e.name] = sink.toByteArray()
+                            total += entrySize
+                        }
+                    }
+                    zis.closeEntry()
+                }
             }
+        } catch (t: Throwable) {
+            // Corrupt zip: return what was read (possibly empty).
         }
         return out
     }

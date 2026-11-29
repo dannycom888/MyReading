@@ -28,18 +28,27 @@ class MobiDrmException : Exception("DRM-protected MOBI")
  */
 object MobiParser {
 
-    private fun u16(b: ByteArray, off: Int): Int =
-        ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
+    // Bounds-checked readers: a truncated/corrupt file must fail with a
+    // controlled IllegalArgumentException, never an index accident.
+    private fun u16(b: ByteArray, off: Int): Int {
+        require(off >= 0 && off + 2 <= b.size) { "u16 out of range" }
+        return ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
+    }
 
-    private fun u32(b: ByteArray, off: Int): Long =
-        ((b[off].toLong() and 0xFF) shl 24) or ((b[off + 1].toLong() and 0xFF) shl 16) or
+    private fun u32(b: ByteArray, off: Int): Long {
+        require(off >= 0 && off + 4 <= b.size) { "u32 out of range" }
+        return ((b[off].toLong() and 0xFF) shl 24) or ((b[off + 1].toLong() and 0xFF) shl 16) or
             ((b[off + 2].toLong() and 0xFF) shl 8) or (b[off + 3].toLong() and 0xFF)
+    }
 
     class PalmDb(val data: ByteArray, val recordOffsets: List<Int>) {
+        /** Total: out-of-range records read as empty, never throw. */
         fun record(i: Int): ByteArray {
+            if (i !in recordOffsets.indices) return ByteArray(0)
             val start = recordOffsets[i]
+            if (start < 0 || start >= data.size) return ByteArray(0)
             val end = if (i + 1 < recordOffsets.size) recordOffsets[i + 1] else data.size
-            return data.copyOfRange(start, end)
+            return data.copyOfRange(start, end.coerceIn(start, data.size))
         }
     }
 
@@ -49,6 +58,7 @@ object MobiParser {
         val offsets = ArrayList<Int>(count)
         var p = 78
         repeat(count) {
+            require(p + 4 <= data.size) { "record table truncated" }
             offsets.add(u32(data, p).toInt())
             p += 8
         }
@@ -57,10 +67,15 @@ object MobiParser {
 
     /** PalmDOC LZ77 decompression (also used directly by unit tests). */
     fun decompressPalmdoc(data: ByteArray): ByteArray {
+        // Output cap: a PalmDOC token stream expands at most ~5.2×, so
+        // 16× headroom can never truncate a real record — but a corrupt
+        // stream can no longer allocate without bound.
+        val cap = maxOf(1 shl 20, data.size * 16)
         var buf = ByteArray(maxOf(64, data.size * 2))
         var size = 0
         fun push(b: Int) {
-            if (size >= buf.size) buf = buf.copyOf(buf.size * 2)
+            if (size >= cap) return
+            if (size >= buf.size) buf = buf.copyOf(minOf(buf.size * 2, cap))
             buf[size++] = b.toByte()
         }
         var i = 0
@@ -87,10 +102,14 @@ object MobiParser {
                     val length = (pair and 0x7) + 3
                     if (distance == 0 || distance > size) break
                     var from = size - distance
-                    repeat(length) {
+                    var n = 0
+                    while (n < length && from < size) {
                         // Byte-by-byte so overlapping copies repeat correctly.
+                        // `from < size` also keeps reads in range when the
+                        // output cap stopped pushes from advancing size.
                         push(buf[from].toInt() and 0xFF)
                         from++
+                        n++
                     }
                 }
             }
@@ -214,7 +233,7 @@ object MobiParser {
             if (db.recordOffsets.isEmpty()) return null
             val h = parseHeaders(db.record(0))
             findCover(db, 1 + h.textRecords)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             null
         }
     }

@@ -11,8 +11,10 @@ import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.graphics.Shader
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
@@ -21,9 +23,11 @@ import android.view.ViewGroup
 import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
@@ -47,17 +51,34 @@ class MainActivity : BaseActivity() {
 
     private lateinit var store: Store
     private lateinit var grid: GridView
+    private lateinit var shelfList: ListView
     private lateinit var titleView: TextView
     private lateinit var searchBar: EditText
     private var currentFolder: String = ""
     private var searchQuery: String = ""
     private var items: List<ShelfItem> = emptyList()
+    private var shelfRows: List<ShelfRow> = emptyList()
     private val pool = Executors.newFixedThreadPool(3)
-    private val coverMemCache = HashMap<String, Bitmap>()
+
+    /**
+     * Bounded cover cache (16 MB of bitmaps). The v1.0.1 HashMap grew
+     * without limit while scrolling — one of the memory pressures
+     * behind the folder-open crash.
+     */
+    private val coverMemCache = object : LruCache<String, Covers.CoverResult>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Covers.CoverResult): Int =
+            value.bitmap?.byteCount?.coerceAtLeast(1) ?: 1
+    }
 
     private sealed class ShelfItem {
         data class Folder(val path: String, val name: String, val count: Int) : ShelfItem()
         data class Book(val book: BookEntry) : ShelfItem()
+    }
+
+    /** One row of the in-folder bookshelf view. */
+    private sealed class ShelfRow {
+        data class FolderRow(val item: ShelfItem.Folder) : ShelfRow()
+        data class BooksRow(val books: List<BookEntry>) : ShelfRow()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -133,16 +154,17 @@ class MainActivity : BaseActivity() {
             background = BitmapDrawable(resources, woodBitmap())
             adapter = ShelfAdapter()
             setOnItemClickListener { _, _, pos, _ ->
-                when (val item = items[pos]) {
+                when (val item = items.getOrNull(pos)) {
                     is ShelfItem.Folder -> {
                         currentFolder = item.path
                         refreshShelf()
                     }
                     is ShelfItem.Book -> openBook(item.book)
+                    null -> Unit
                 }
             }
             setOnItemLongClickListener { _, _, pos, _ ->
-                val item = items[pos]
+                val item = items.getOrNull(pos)
                 if (item is ShelfItem.Book) {
                     showBookMenu(item.book)
                     true
@@ -150,7 +172,28 @@ class MainActivity : BaseActivity() {
             }
         }
         root.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // In-folder bookshelf (v1.0.2): rows of 3 books standing on
+        // wooden boards over a warm wood wall. Shown only inside a
+        // folder; root and search keep the grid above.
+        shelfList = ListView(this).apply {
+            divider = null
+            dividerHeight = 0
+            background = BitmapDrawable(resources, ShelfArt.wallBitmap()).apply {
+                setTileModeXY(Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+            }
+            adapter = ShelfRowAdapter()
+            visibility = View.GONE
+        }
+        root.addView(shelfList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
+    }
+
+    /** Folder contents get the bookshelf; root/search keep the grid. */
+    private fun updateViewMode() {
+        val shelf = currentFolder.isNotEmpty() && searchQuery.isEmpty()
+        shelfList.visibility = if (shelf) View.VISIBLE else View.GONE
+        grid.visibility = if (shelf) View.GONE else View.VISIBLE
     }
 
     /** Brown wooden-plank background, drawn in code (Moon+ shelf feel). */
@@ -273,24 +316,57 @@ class MainActivity : BaseActivity() {
         }
     }
 
+    /**
+     * Folder-open hardening (v1.0.2): building the listing must never
+     * crash the app. Any failure degrades to an empty view plus an
+     * error toast instead of taking the process down.
+     */
     private fun refreshShelf() {
+        try {
+            refreshShelfOrThrow()
+        } catch (t: Throwable) {
+            items = emptyList()
+            shelfRows = emptyList()
+            try {
+                (grid.adapter as? ShelfAdapter)?.notifyDataSetChanged()
+                (shelfList.adapter as? ShelfRowAdapter)?.notifyDataSetChanged()
+                updateViewMode()
+            } catch (ignored: Throwable) {
+                // Even the fallback UI update failed; stay alive.
+            }
+            if (store.settings.rootUri.isNotEmpty()) {
+                Toast.makeText(this, R.string.shelf_load_error, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun refreshShelfOrThrow() {
         val books = store.books
         titleView.text = when {
             searchQuery.isNotEmpty() -> getString(R.string.menu_search) + ": " + searchQuery
             currentFolder.isEmpty() -> getString(R.string.shelf_root_name)
             else -> ShelfGrouping.displayName(currentFolder)
         }
-        items = if (searchQuery.isNotEmpty()) {
-            books.filter { it.title.contains(searchQuery, ignoreCase = true) }
+        if (searchQuery.isNotEmpty()) {
+            items = books.filter { it.title.contains(searchQuery, ignoreCase = true) }
                 .map { ShelfItem.Book(it) }
+            shelfRows = emptyList()
         } else {
             val folders = ShelfGrouping.childFolders(books, currentFolder).map { path ->
                 ShelfItem.Folder(path, ShelfGrouping.displayName(path), ShelfGrouping.countUnder(books, path))
             }
-            val loose = ShelfGrouping.booksIn(books, currentFolder).map { ShelfItem.Book(it) }
-            folders + loose
+            val loose = ShelfGrouping.booksIn(books, currentFolder)
+            items = folders + loose.map { ShelfItem.Book(it) }
+            // Bookshelf rows: subfolders as header rows, then the
+            // folder's own books in rows of three.
+            val rows = ArrayList<ShelfRow>()
+            folders.forEach { rows.add(ShelfRow.FolderRow(it)) }
+            loose.chunked(3).forEach { rows.add(ShelfRow.BooksRow(it)) }
+            shelfRows = rows
         }
         (grid.adapter as ShelfAdapter).notifyDataSetChanged()
+        (shelfList.adapter as ShelfRowAdapter).notifyDataSetChanged()
+        updateViewMode()
         if (items.isEmpty() && store.settings.rootUri.isNotEmpty() && searchQuery.isEmpty()) {
             Toast.makeText(this, R.string.empty_folder, Toast.LENGTH_SHORT).show()
         }
@@ -399,6 +475,59 @@ class MainActivity : BaseActivity() {
         super.onBackPressed()
     }
 
+    /** Generated placeholder cover, or null if even that fails. */
+    private fun placeholderFor(book: BookEntry): Bitmap? =
+        try {
+            Covers.generatedCover(book)
+        } catch (t: Throwable) {
+            null
+        }
+
+    /**
+     * Async cover load shared by both adapters: shows [placeholder]
+     * immediately, swaps in the real cover when ready. Every step is
+     * Throwable-guarded — a bad book degrades to its placeholder.
+     */
+    private fun loadCoverInto(image: ImageView, book: BookEntry, placeholder: Bitmap?) {
+        val key = book.uriString
+        val cached = coverMemCache.get(key)
+        if (cached?.bitmap != null) {
+            image.tag = null
+            image.setImageBitmap(cached.bitmap)
+            return
+        }
+        image.tag = key
+        image.setImageBitmap(placeholder)
+        pool.execute {
+            val result = try {
+                Covers.loadCover(this@MainActivity, book)
+            } catch (t: Throwable) {
+                null
+            }
+            if (result?.bitmap != null) {
+                coverMemCache.put(key, result)
+                runOnUiThread {
+                    if (image.tag == key) image.setImageBitmap(result.bitmap)
+                }
+            }
+        }
+    }
+
+    @Volatile
+    private var folderBmp: Bitmap? = null
+
+    private fun folderBitmap(): Bitmap {
+        folderBmp?.let { return it }
+        val bmp = Bitmap.createBitmap(240, 336, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val body = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFB74D.toInt() }
+        val dark = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF57C00.toInt() }
+        c.drawRoundRect(8f, 70f, 232f, 320f, 14f, 14f, body)
+        c.drawRoundRect(8f, 40f, 120f, 84f, 12f, 12f, dark)
+        folderBmp = bmp
+        return bmp
+    }
+
     private inner class ShelfAdapter : BaseAdapter() {
         override fun getCount(): Int = items.size
         override fun getItem(pos: Int): Any = items[pos]
@@ -406,12 +535,30 @@ class MainActivity : BaseActivity() {
 
         override fun getView(pos: Int, convertView: View?, parent: ViewGroup?): View {
             val cell = (convertView as? LinearLayout) ?: buildCell()
-            val item = items[pos]
+            try {
+                bind(cell, items[pos])
+            } catch (t: Throwable) {
+                // Last-resort cell: title only, no image work at all.
+                try {
+                    (cell.getChildAt(0) as ImageView).setImageBitmap(null)
+                    (cell.getChildAt(1) as TextView).text =
+                        (items.getOrNull(pos) as? ShelfItem.Book)?.book?.title
+                            ?: (items.getOrNull(pos) as? ShelfItem.Folder)?.name ?: ""
+                    (cell.getChildAt(2) as TextView).text = ""
+                } catch (ignored: Throwable) {
+                    // Stay alive no matter what.
+                }
+            }
+            return cell
+        }
+
+        private fun bind(cell: LinearLayout, item: ShelfItem) {
             val image = cell.getChildAt(0) as ImageView
             val label = cell.getChildAt(1) as TextView
             val sub = cell.getChildAt(2) as TextView
             when (item) {
                 is ShelfItem.Folder -> {
+                    image.tag = null
                     image.setImageBitmap(folderBitmap())
                     label.text = item.name
                     sub.text = getString(R.string.books_count, item.count)
@@ -422,26 +569,9 @@ class MainActivity : BaseActivity() {
                     sub.text = if (p != null && p.percent > 0.05) {
                         getString(R.string.read_percent, "%.1f".format(p.percent))
                     } else ""
-                    val key = item.book.uriString
-                    val cached = synchronized(coverMemCache) { coverMemCache[key] }
-                    if (cached != null) {
-                        image.setImageBitmap(cached)
-                    } else {
-                        image.setImageBitmap(Covers.generatedCover(item.book))
-                        image.tag = key
-                        pool.execute {
-                            val bmp = Covers.coverBitmap(this@MainActivity, item.book)
-                            if (bmp != null) {
-                                synchronized(coverMemCache) { coverMemCache[key] = bmp }
-                                runOnUiThread {
-                                    if (image.tag == key) image.setImageBitmap(bmp)
-                                }
-                            }
-                        }
-                    }
+                    loadCoverInto(image, item.book, placeholderFor(item.book))
                 }
             }
-            return cell
         }
 
         private fun buildCell(): LinearLayout {
@@ -471,20 +601,154 @@ class MainActivity : BaseActivity() {
             })
             return cell
         }
+    }
 
-        @Volatile
-        private var folderBmp: Bitmap? = null
+    /**
+     * In-folder bookshelf (v1.0.2): each row is up to 3 books standing
+     * on a wooden board (see [ShelfArt]); subfolders become simple
+     * header rows above the shelves. Binding is Throwable-guarded per
+     * row, same as the grid — one bad book shows its placeholder.
+     */
+    private inner class ShelfRowAdapter : BaseAdapter() {
+        override fun getCount(): Int = shelfRows.size
+        override fun getItem(pos: Int): Any = shelfRows[pos]
+        override fun getItemId(pos: Int): Long = pos.toLong()
+        override fun getViewTypeCount(): Int = 2
+        override fun getItemViewType(pos: Int): Int =
+            if (shelfRows.getOrNull(pos) is ShelfRow.FolderRow) 0 else 1
 
-        private fun folderBitmap(): Bitmap {
-            folderBmp?.let { return it }
-            val bmp = Bitmap.createBitmap(240, 336, Bitmap.Config.ARGB_8888)
-            val c = Canvas(bmp)
-            val body = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFB74D.toInt() }
-            val dark = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF57C00.toInt() }
-            c.drawRoundRect(8f, 70f, 232f, 320f, 14f, 14f, body)
-            c.drawRoundRect(8f, 40f, 120f, 84f, 12f, 12f, dark)
-            folderBmp = bmp
-            return bmp
+        override fun getView(pos: Int, convertView: View?, parent: ViewGroup?): View {
+            return try {
+                when (val row = shelfRows[pos]) {
+                    is ShelfRow.FolderRow -> folderRowView(row.item, convertView)
+                    is ShelfRow.BooksRow -> booksRowView(row.books, convertView)
+                }
+            } catch (t: Throwable) {
+                // A row that fails to build degrades to an empty view.
+                convertView ?: View(this@MainActivity)
+            }
+        }
+
+        private fun folderRowView(item: ShelfItem.Folder, convertView: View?): View {
+            val row = (convertView as? LinearLayout)?.takeIf { it.tag == "folder" }
+                ?: buildFolderRow()
+            try {
+                (row.getChildAt(0) as ImageView).setImageBitmap(folderBitmap())
+                (row.getChildAt(1) as TextView).text = item.name
+                (row.getChildAt(2) as TextView).text =
+                    getString(R.string.books_count, item.count)
+                row.setOnClickListener {
+                    currentFolder = item.path
+                    refreshShelf()
+                }
+            } catch (t: Throwable) {
+                // Leave the row as-is; navigation just won't bind.
+            }
+            return row
+        }
+
+        private fun buildFolderRow(): LinearLayout {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                tag = "folder"
+                layoutParams = AbsListView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+            }
+            row.addView(ImageView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(42))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            })
+            row.addView(TextView(this@MainActivity).apply {
+                setTextColor(Color.WHITE)
+                textSize = 16f
+                setShadowLayer(3f, 0f, 1f, Color.BLACK)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(dp(12), 0, 0, 0)
+            })
+            row.addView(TextView(this@MainActivity).apply {
+                setTextColor(0xFFFFCC80.toInt())
+                textSize = 13f
+            })
+            return row
+        }
+
+        private fun booksRowView(books: List<BookEntry>, convertView: View?): View {
+            val root = (convertView as? LinearLayout)?.takeIf { it.tag == "shelf" }
+                ?: buildShelfRow()
+            val strip = root.getChildAt(0) as LinearLayout
+            for (i in 0 until 3) {
+                val slot = strip.getChildAt(i) as FrameLayout
+                val img = slot.getChildAt(0) as ImageView
+                val book = books.getOrNull(i)
+                if (book == null) {
+                    img.tag = null
+                    img.setImageBitmap(null)
+                    img.contentDescription = null
+                    slot.setOnClickListener(null)
+                    slot.setOnLongClickListener(null)
+                } else {
+                    img.contentDescription = book.title
+                    slot.setOnClickListener { openBook(book) }
+                    slot.setOnLongClickListener {
+                        showBookMenu(book)
+                        true
+                    }
+                    try {
+                        loadCoverInto(img, book, placeholderFor(book))
+                    } catch (t: Throwable) {
+                        img.setImageBitmap(null)
+                    }
+                }
+            }
+            return root
+        }
+
+        private fun buildShelfRow(): LinearLayout {
+            val root = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                tag = "shelf"
+                layoutParams = AbsListView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val strip = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(176)
+                )
+                setPadding(dp(10), dp(12), dp(10), 0)
+            }
+            repeat(3) {
+                val slot = FrameLayout(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
+                    )
+                }
+                slot.addView(ImageView(this@MainActivity).apply {
+                    // Natural aspect (FIT_CENTER, no crop); the book's
+                    // bottom edge rests on the board below the strip.
+                    layoutParams = FrameLayout.LayoutParams(
+                        dp(104), dp(156),
+                        Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    )
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                })
+                strip.addView(slot)
+            }
+            root.addView(strip)
+            root.addView(ImageView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(21)
+                )
+                scaleType = ImageView.ScaleType.FIT_XY
+                setImageBitmap(ShelfArt.boardBitmap())
+                isClickable = false
+            })
+            return root
         }
     }
 

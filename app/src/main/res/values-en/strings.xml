@@ -14,6 +14,7 @@
     <string name="search_hint">Search titles (all folders)…</string>
     <string name="books_count">%1$d books</string>
     <string name="empty_folder">No books in this folder</string>
+    <string name="shelf_load_error">Could not open this folder — please rescan or re-pick the folder</string>
     <string name="scanning">Scanning…</string>
     <string name="read_percent">%1$s%% read</string>
     <string name="book_info">Book info</string>

@@ -12,37 +12,79 @@ import android.net.Uri
 import com.dannycom888.myreading.model.BookEntry
 import com.dannycom888.myreading.model.BookFormat
 import com.dannycom888.myreading.model.EpubParser
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.security.MessageDigest
 
 /**
- * Cover thumbnails cached as PNGs in cacheDir/covers. EPUB → embedded
- * cover, PDF → first page, TXT / no cover → generated title cover.
- * Call from a background thread.
+ * Cover thumbnails cached as PNGs in cacheDir/covers. EPUB/MOBI/UMD →
+ * embedded cover, PDF → first page, TXT / no cover → generated title
+ * cover. Covers keep their natural aspect ratio, fitted inside
+ * [W]×[H]. Call from a background thread.
+ *
+ * Crash-hardened (v1.0.2): every entry point catches [Throwable] — not
+ * just [Exception] — because the original folder-open crash was an
+ * [OutOfMemoryError] escaping `catch (Exception)` on a pool thread.
+ * File reads and bitmap decodes are size-capped so one huge or
+ * malformed book can never take the shelf down with it; worst case it
+ * shows the generated placeholder.
  */
 object Covers {
 
     private const val W = 300
     private const val H = 420
 
-    fun coverBitmap(context: Context, book: BookEntry): Bitmap? {
-        val file = cacheFile(context, book)
-        if (file.exists()) {
-            BitmapFactory.decodeFile(file.absolutePath)?.let { return it }
-        }
-        val bmp = generate(context, book) ?: return null
+    /** Books larger than this are not read into memory for a cover. */
+    private const val MAX_BOOK_BYTES = 128 * 1024 * 1024
+
+    /** Decoded covers are sampled down to at most this multiple of target. */
+    private const val DECODE_OVERSAMPLE = 2
+
+    data class CoverResult(val bitmap: Bitmap?, val isReal: Boolean)
+
+    /** Never throws. Falls back: disk cache → extracted cover → generated. */
+    fun loadCover(context: Context, book: BookEntry): CoverResult {
         try {
-            file.parentFile?.mkdirs()
-            FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
-        } catch (e: Exception) {
-            // Cache failure is fine; the bitmap is still returned.
+            val file = cacheFile(context, book)
+            if (file.exists()) {
+                val cached = decodeFileCapped(file)
+                if (cached != null) return CoverResult(cached, isReal = true)
+            }
+            val real = try {
+                generateReal(context, book)
+            } catch (t: Throwable) {
+                null
+            }
+            if (real != null) {
+                try {
+                    file.parentFile?.mkdirs()
+                    FileOutputStream(file).use { real.compress(Bitmap.CompressFormat.PNG, 90, it) }
+                } catch (t: Throwable) {
+                    // Cache failure is fine; the bitmap is still returned.
+                }
+                return CoverResult(real, isReal = true)
+            }
+        } catch (t: Throwable) {
+            // Even cache lookup / placeholder prep must not kill the caller.
         }
-        return bmp
+        val generated = try {
+            generatedCover(book)
+        } catch (t: Throwable) {
+            null
+        }
+        return CoverResult(generated, isReal = false)
     }
 
+    /** Back-compat wrapper: bitmap only, generated placeholder included. */
+    fun coverBitmap(context: Context, book: BookEntry): Bitmap? =
+        loadCover(context, book).bitmap
+
     private fun cacheFile(context: Context, book: BookEntry): File {
-        val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size)
+        // "fit2": v1.0.2 switched from centre-crop to aspect-fit; old
+        // cropped cache entries must not be reused.
+        val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size + "|fit2")
         return File(File(context.cacheDir, "covers"), "$key.png")
     }
 
@@ -51,40 +93,95 @@ object Covers {
         return d.joinToString("") { "%02x".format(it) }
     }
 
-    private fun generate(context: Context, book: BookEntry): Bitmap? {
+    /** Decode a cached PNG, downsampling if it is somehow oversized. */
+    private fun decodeFileCapped(file: File): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = CoverMath.sampleSize(
+                    bounds.outWidth, bounds.outHeight, W * DECODE_OVERSAMPLE, H * DECODE_OVERSAMPLE
+                )
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)?.let { scaleFit(it) }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Decode embedded cover bytes with bounds-checked downsampling:
+     * the full-resolution bitmap is never materialised, so a
+     * multi-thousand-pixel cover costs ~600×840 px, not ~50 MB.
+     */
+    private fun decodeBytesCapped(bytes: ByteArray): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = CoverMath.sampleSize(
+                    bounds.outWidth, bounds.outHeight, W * DECODE_OVERSAMPLE, H * DECODE_OVERSAMPLE
+                )
+            }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+            scaleFit(decoded)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** Read a whole book file, refusing anything over [MAX_BOOK_BYTES]. */
+    private fun readBookBytes(context: Context, uri: Uri): ByteArray? {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { readCapped(it, MAX_BOOK_BYTES) }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun readCapped(input: InputStream, cap: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (out.size() + n > cap) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** Extracted (real) cover only; null when the book has none / fails. */
+    private fun generateReal(context: Context, book: BookEntry): Bitmap? {
         val uri = Uri.parse(book.uriString)
         when (book.format) {
             BookFormat.EPUB -> {
                 try {
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    val bytes = readBookBytes(context, uri)
                     val cover = bytes?.let { EpubParser.extractCover(it) }
-                    if (cover != null) {
-                        BitmapFactory.decodeByteArray(cover, 0, cover.size)?.let { return scaleCrop(it) }
-                    }
-                } catch (e: Exception) {
-                    // fall through to generated cover
+                    if (cover != null) decodeBytesCapped(cover)?.let { return it }
+                } catch (t: Throwable) {
+                    // fall through: no real cover
                 }
             }
             BookFormat.MOBI -> {
                 try {
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    val bytes = readBookBytes(context, uri)
                     val cover = bytes?.let { com.dannycom888.myreading.model.MobiParser.extractCover(it) }
-                    if (cover != null) {
-                        BitmapFactory.decodeByteArray(cover, 0, cover.size)?.let { return scaleCrop(it) }
-                    }
-                } catch (e: Exception) {
-                    // fall through to generated cover
+                    if (cover != null) decodeBytesCapped(cover)?.let { return it }
+                } catch (t: Throwable) {
+                    // fall through: no real cover
                 }
             }
             BookFormat.UMD -> {
                 try {
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    val bytes = readBookBytes(context, uri)
                     val cover = bytes?.let { com.dannycom888.myreading.model.UmdParser.extractCover(it) }
-                    if (cover != null) {
-                        BitmapFactory.decodeByteArray(cover, 0, cover.size)?.let { return scaleCrop(it) }
-                    }
-                } catch (e: Exception) {
-                    // fall through to generated cover
+                    if (cover != null) decodeBytesCapped(cover)?.let { return it }
+                } catch (t: Throwable) {
+                    // fall through: no real cover
                 }
             }
             BookFormat.PDF -> {
@@ -93,32 +190,41 @@ object Covers {
                         PdfRenderer(pfd).use { renderer ->
                             if (renderer.pageCount > 0) {
                                 renderer.openPage(0).use { page ->
-                                    val scale = W.toFloat() / page.width
-                                    val bmp = Bitmap.createBitmap(W, (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-                                    bmp.eraseColor(Color.WHITE)
-                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                    return scaleCrop(bmp)
+                                    if (page.width > 0 && page.height > 0) {
+                                        // Fit inside W×H — an extreme-aspect
+                                        // page can no longer request a giant
+                                        // bitmap (that was an OOM source).
+                                        val dims = CoverMath.fitWithin(page.width, page.height, W, H)
+                                        if (dims != null) {
+                                            val bmp = Bitmap.createBitmap(
+                                                dims.first, dims.second, Bitmap.Config.ARGB_8888
+                                            )
+                                            bmp.eraseColor(Color.WHITE)
+                                            page.render(
+                                                bmp, null, null,
+                                                PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                                            )
+                                            return bmp
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                } catch (e: Exception) {
-                    // fall through to generated cover
+                } catch (t: Throwable) {
+                    // fall through: no real cover
                 }
             }
             BookFormat.TXT -> Unit
         }
-        return generatedCover(book)
+        return null
     }
 
-    private fun scaleCrop(src: Bitmap): Bitmap {
-        val scale = maxOf(W.toFloat() / src.width, H.toFloat() / src.height)
-        val sw = (src.width * scale).toInt()
-        val sh = (src.height * scale).toInt()
-        val scaled = Bitmap.createScaledBitmap(src, sw, sh, true)
-        val x = ((sw - W) / 2).coerceAtLeast(0)
-        val y = ((sh - H) / 2).coerceAtLeast(0)
-        return Bitmap.createBitmap(scaled, x, y, minOf(W, sw), minOf(H, sh))
+    /** Scale to fit inside W×H preserving aspect; never crops. */
+    private fun scaleFit(src: Bitmap): Bitmap {
+        val dims = CoverMath.fitWithin(src.width, src.height, W, H) ?: return src
+        if (dims.first == src.width && dims.second == src.height) return src
+        return Bitmap.createScaledBitmap(src, dims.first, dims.second, true)
     }
 
     private val PALETTE = intArrayOf(

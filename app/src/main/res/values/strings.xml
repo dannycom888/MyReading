@@ -14,6 +14,7 @@
     <string name="search_hint">搜索书名（全部文件夹）…</string>
     <string name="books_count">%1$d 本书</string>
     <string name="empty_folder">这个文件夹里没有书</string>
+    <string name="shelf_load_error">这个文件夹打开失败，请重新扫描或重新选择文件夹</string>
     <string name="scanning">正在扫描…</string>
     <string name="read_percent">已读 %1$s%%</string>
     <string name="book_info">书籍信息</string>
