@@ -52,6 +52,37 @@ class StoreTest {
     }
 
     @Test
+    fun pageTurnModeAndTtsVoiceRoundTrip() {
+        val dir = Files.createTempDirectory("myreading-store3").toFile()
+        try {
+            val s1 = Store(dir)
+            // Defaults for a fresh install / an upgrade without the keys.
+            assertEquals("curl", s1.settings.pageTurnMode)
+            assertEquals("", s1.settings.ttsVoiceName)
+            s1.settings.pageTurnMode = "slide"
+            s1.settings.ttsVoiceName = "zh-cn-x-cmn-network"
+            s1.saveSettings()
+            val s2 = Store(dir)
+            assertEquals("slide", s2.settings.pageTurnMode)
+            assertEquals("zh-cn-x-cmn-network", s2.settings.ttsVoiceName)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unknownPageTurnModeFallsBackToCurl() {
+        val dir = Files.createTempDirectory("myreading-store4").toFile()
+        try {
+            File(dir, "settings.txt").writeText("pageTurn\tbogus\n")
+            val s = Store(dir)
+            assertEquals("curl", s.settings.pageTurnMode)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun removedBooksStayRemoved() {
         val dir = Files.createTempDirectory("myreading-store2").toFile()
         try {

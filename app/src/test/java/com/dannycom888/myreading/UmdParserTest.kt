@@ -4,6 +4,7 @@ import com.dannycom888.myreading.model.ComicUmdException
 import com.dannycom888.myreading.model.UmdParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -67,6 +68,12 @@ class UmdParserTest {
         content.write(compressed)
         block(out, 0x09, content.toByteArray())
         return out.toByteArray()
+    }
+
+    @Test
+    fun extractAuthorReadsHeaderSection() {
+        assertEquals("作者甲", UmdParser.extractAuthor(buildUmd()))
+        assertNull(UmdParser.extractAuthor(byteArrayOf(1, 2, 3, 4)))
     }
 
     @Test

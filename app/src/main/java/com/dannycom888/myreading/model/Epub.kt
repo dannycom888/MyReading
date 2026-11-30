@@ -103,6 +103,21 @@ object EpubParser {
         return EpubBook(title, author, chapters, sb.toString(), coverBytes)
     }
 
+    /** Author only (OPF dc:creator) — cheap path for the shelf placeholder. */
+    fun extractAuthor(epubBytes: ByteArray): String? {
+        return try {
+            val entries = unzip(epubBytes)
+            val container = entries["META-INF/container.xml"]
+                ?.let { String(it, Charsets.UTF_8) } ?: return null
+            val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""")
+                .find(container)?.groupValues?.get(1) ?: return null
+            val opf = String(entries[opfPath] ?: return null, Charsets.UTF_8)
+            tagText(opf, "dc:creator").trim().takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     /** Cover image bytes only — cheap path used by the shelf (no text parse). */
     fun extractCover(epubBytes: ByteArray): ByteArray? {
         return try {

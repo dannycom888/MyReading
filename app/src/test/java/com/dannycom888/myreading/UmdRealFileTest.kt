@@ -50,6 +50,14 @@ class UmdRealFileTest {
     }
 
     @Test
+    fun extractAuthorFromRealFiles() {
+        assertEquals("猪首领大作家", UmdParser.extractAuthor(loadSample()))
+        val stream = javaClass.classLoader!!.getResourceAsStream("umd/sanjian.umd")
+        assertNotNull("fixture umd/sanjian.umd missing from test resources", stream)
+        assertEquals("古龙", UmdParser.extractAuthor(stream!!.readBytes()))
+    }
+
+    @Test
     fun declaredChapterTitleIsReadFromFile() {
         // The one chapter the file itself declares (0x84 section).
         assertEquals(listOf("第 1 章"), UmdParser.declaredChapterTitles(loadSample()))

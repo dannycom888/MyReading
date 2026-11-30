@@ -50,6 +50,16 @@
     <string name="setting_line_spacing">Line spacing</string>
     <string name="setting_margin">Margins</string>
     <string name="setting_theme">Theme</string>
+    <string name="setting_page_turn">Page turn</string>
+    <string name="turn_curl">Curl</string>
+    <string name="turn_slide">Slide</string>
+    <string name="turn_none">None</string>
+    <string name="setting_tts_voice">Read-aloud voice</string>
+    <string name="voice_pick">Choose voice</string>
+    <string name="voice_pick_title">Choose a read-aloud voice</string>
+    <string name="voice_follow_default">System default</string>
+    <string name="voice_default_tag">default</string>
+    <string name="voice_no_chinese">No Chinese voice found. Install Chinese (Mandarin) voice data in system Settings → Text-to-speech → Install voice data, then come back.</string>
     <string name="theme_beige">Aged book (pale yellow)</string>
     <string name="theme_white">White</string>
     <string name="theme_green">Eye-care green</string>

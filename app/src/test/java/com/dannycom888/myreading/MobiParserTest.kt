@@ -3,6 +3,7 @@ package com.dannycom888.myreading
 import com.dannycom888.myreading.model.MobiDrmException
 import com.dannycom888.myreading.model.MobiParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -140,6 +141,13 @@ class MobiParserTest {
     private val html =
         "<html><body><p>第一章 开始</p><p>我想和这个世界谈谈，谈谈它的过去和未来。</p>" +
             "<p>第二章 继续</p><p>宝贝，宝贝，故事还在继续下去。</p></body></html>"
+
+    @Test
+    fun extractAuthorReadsExthOnly() {
+        val bytes = buildMobi(html.toByteArray(Charsets.UTF_8), compression = 1)
+        assertEquals("韩寒", com.dannycom888.myreading.model.MobiParser.extractAuthor(bytes))
+        assertNull(com.dannycom888.myreading.model.MobiParser.extractAuthor(byteArrayOf(9, 9, 9)))
+    }
 
     @Test
     fun uncompressedChineseMobi() {

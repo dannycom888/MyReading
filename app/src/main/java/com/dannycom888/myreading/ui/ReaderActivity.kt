@@ -1,18 +1,23 @@
 package com.dannycom888.myreading.ui
 
 import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.RadioButton
@@ -32,6 +37,8 @@ import com.dannycom888.myreading.model.LangDetect
 import com.dannycom888.myreading.model.LineMeasurer
 import com.dannycom888.myreading.model.Paginator
 import com.dannycom888.myreading.model.TextCodec
+import com.dannycom888.myreading.model.TtsVoiceFilter
+import com.dannycom888.myreading.model.VoiceInfo
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,6 +53,7 @@ class ReaderActivity : BaseActivity() {
 
     private lateinit var store: Store
     private lateinit var pageView: TextView
+    private lateinit var curlView: PageCurlView
     private lateinit var statusView: TextView
     private lateinit var menuBar: LinearLayout
     private lateinit var slider: SeekBar
@@ -65,6 +73,12 @@ class ReaderActivity : BaseActivity() {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var ttsPlaying = false
+    private var onTtsReady: (() -> Unit)? = null
+
+    private companion object {
+        /** Utterance id for voice-picker previews (never a book page). */
+        const val PREVIEW_ID = "voice-preview"
+    }
 
     private data class ThemeColors(val bg: Int, val fg: Int)
 
@@ -93,13 +107,28 @@ class ReaderActivity : BaseActivity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         pageView = TextView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
             gravity = Gravity.TOP or Gravity.START
             setOnTouchListener { _, ev -> onPageTouch(ev) }
         }
-        root.addView(pageView)
+        curlView = PageCurlView(this).apply { host = curlHost }
+        val pageStack = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            addView(
+                pageView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            addView(
+                curlView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        root.addView(pageStack)
 
         statusView = TextView(this).apply {
             textSize = 12f
@@ -140,6 +169,18 @@ class ReaderActivity : BaseActivity() {
         root.addView(menuBar)
         setContentView(root)
         applyReadingStyle()
+        updatePageTurnUi()
+    }
+
+    /** Curl overlay is only live in 仿真 mode; other modes use pageView. */
+    private fun updatePageTurnUi() {
+        if (!::curlView.isInitialized) return
+        if (store.settings.pageTurnMode == "curl") {
+            curlView.visibility = View.VISIBLE
+        } else {
+            curlView.reset()
+            curlView.visibility = View.GONE
+        }
     }
 
     private fun barButton(resId: Int, action: () -> Unit): TextView =
@@ -327,6 +368,7 @@ class ReaderActivity : BaseActivity() {
         pageView.textSize = s.fontSizeSp
         pageView.setLineSpacing(0f, s.lineSpacing)
         pageView.setPadding(dp(s.marginDp), dp(12), dp(s.marginDp), dp(12))
+        if (::curlView.isInitialized) curlView.backTint = colors.bg
     }
 
     private fun showPage() {
@@ -382,7 +424,10 @@ class ReaderActivity : BaseActivity() {
                 val dx = ev.x - downX
                 val dy = ev.y - downY
                 val dt = System.currentTimeMillis() - downTime
-                if (kotlin.math.abs(dx) > dp(48) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5) {
+                // "none" mode: no swipe turns (tap zones still work).
+                val swipe = store.settings.pageTurnMode != "none" &&
+                    kotlin.math.abs(dx) > dp(48) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5
+                if (swipe) {
                     if (dx < 0) turnPage(1) else turnPage(-1)
                 } else if (kotlin.math.abs(dx) < dp(12) && kotlin.math.abs(dy) < dp(12) && dt < 400) {
                     val w = pageView.width
@@ -403,24 +448,115 @@ class ReaderActivity : BaseActivity() {
         menuBar.visibility = if (menuVisible) View.VISIBLE else View.GONE
     }
 
-    private fun turnPage(dir: Int) {
-        stopTts()
+    /** (chapter, page) a turn in [dir] lands on, or null at the ends. */
+    private fun peekTarget(dir: Int): Pair<Int, Int>? {
+        if (!loaded || chapters.isEmpty()) return null
         val starts = pageStarts(chapter)
         var p = page + dir
         var ch = chapter
         if (p >= starts.size) {
             if (ch + 1 < chapters.size) {
                 ch++; p = 0
-            } else return
+            } else return null
         } else if (p < 0) {
             if (ch - 1 >= 0) {
                 ch--
                 p = pageStarts(ch).size - 1
-            } else return
+            } else return null
         }
-        chapter = ch
-        page = p
+        return ch to p
+    }
+
+    private fun turnPage(dir: Int) {
+        val target = peekTarget(dir) ?: return
+        stopTts()
+        chapter = target.first
+        page = target.second
         showPage()
+    }
+
+    // ------------------------------------------------------- curl （仿真翻页）
+
+    private val curlHost = object : PageCurlView.Host {
+        override fun canTurn(dir: Int): Boolean = peekTarget(dir) != null
+
+        override fun peekTargetPage(dir: Int): Pair<Int, Int>? = peekTarget(dir)
+
+        override fun snapshotCurrentPage(): Bitmap? {
+            if (pageView.width <= 0 || pageView.height <= 0) return null
+            return try {
+                val bmp = Bitmap.createBitmap(
+                    pageView.width, pageView.height, Bitmap.Config.ARGB_8888
+                )
+                pageView.draw(Canvas(bmp))
+                bmp
+            } catch (t: Throwable) {
+                null
+            }
+        }
+
+        override fun renderPage(chapter: Int, page: Int): Bitmap? =
+            renderPageBitmap(chapter, page)
+
+        override fun commitTurn(target: Pair<Int, Int>) {
+            stopTts()
+            chapter = target.first.coerceIn(0, maxOf(0, chapters.size - 1))
+            page = target.second
+            showPage()
+        }
+
+        override fun onCenterTap() = toggleMenu()
+    }
+
+    /**
+     * Render one page exactly as [pageView] would show it: same text
+     * (same pagination), same typeface/size/spacing/padding/colours and
+     * the same theme background — drawn into an offscreen bitmap for the
+     * curl overlay.
+     */
+    private fun renderPageBitmap(chIdx: Int, pgIdx: Int): Bitmap? {
+        if (!loaded || chIdx !in chapters.indices) return null
+        val w = pageView.width
+        val h = pageView.height
+        if (w <= 0 || h <= 0) return null
+        return try {
+            val c = chapters[chIdx]
+            val text = fullText.substring(c.start, c.end)
+            val starts = pageStarts(chIdx)
+            if (pgIdx !in starts.indices) return null
+            val startLocal = starts[pgIdx]
+            val endLocal = if (pgIdx + 1 < starts.size) starts[pgIdx + 1] else text.length
+            val pageText = text.substring(startLocal, endLocal)
+
+            val tv = TextView(this)
+            tv.typeface = pageView.typeface
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, pageView.textSize)
+            tv.setLineSpacing(pageView.lineSpacingExtra, pageView.lineSpacingMultiplier)
+            tv.setPadding(
+                pageView.paddingLeft, pageView.paddingTop,
+                pageView.paddingRight, pageView.paddingBottom
+            )
+            tv.setTextColor(pageView.currentTextColor)
+            tv.gravity = Gravity.TOP or Gravity.START
+            tv.text = pageText
+            tv.measure(
+                View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+            )
+            tv.layout(0, 0, w, h)
+
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            if (store.settings.theme == "beige") {
+                canvas.drawBitmap(paperBitmap(), null, Rect(0, 0, w, h), null)
+            } else {
+                canvas.drawColor(themeColors().bg)
+            }
+            tv.draw(canvas)
+            bmp
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     // ---------------------------------------------------------------- dialogs
@@ -656,9 +792,65 @@ class ReaderActivity : BaseActivity() {
         }
         container.addView(themeGroup)
 
+        container.addView(TextView(this).apply {
+            setText(R.string.setting_page_turn)
+            textSize = 15f
+            setPadding(0, dp(12), 0, 0)
+        })
+        val turnGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val turnModes = listOf(
+            "curl" to R.string.turn_curl,
+            "slide" to R.string.turn_slide,
+            "none" to R.string.turn_none,
+        )
+        turnModes.forEachIndexed { i, (key, label) ->
+            turnGroup.addView(RadioButton(this).apply {
+                setText(label)
+                id = 200 + i
+                tag = key
+            })
+        }
+        val turnIdx = turnModes.indexOfFirst { it.first == s.pageTurnMode }.coerceAtLeast(0)
+        turnGroup.check(200 + turnIdx)
+        turnGroup.setOnCheckedChangeListener { group, id ->
+            val key = group.findViewById<RadioButton>(id)?.tag as? String
+                ?: return@setOnCheckedChangeListener
+            s.pageTurnMode = key
+            store.saveSettings()
+            updatePageTurnUi()
+        }
+        container.addView(turnGroup)
+
+        container.addView(TextView(this).apply {
+            setText(R.string.setting_tts_voice)
+            textSize = 15f
+            setPadding(0, dp(12), 0, 0)
+        })
+        val voiceValue = TextView(this).apply {
+            text = currentVoiceLabel()
+            textSize = 13f
+            setPadding(0, dp(2), 0, 0)
+        }
+        container.addView(voiceValue)
+        container.addView(TextView(this).apply {
+            setText(R.string.voice_pick)
+            textSize = 15f
+            setTextColor(0xFF1E88E5.toInt())
+            setPadding(0, dp(6), 0, dp(8))
+            setOnClickListener { showVoicePicker() }
+        })
+
         AlertDialog.Builder(this).setTitle(R.string.settings).setView(container)
             .setPositiveButton(R.string.ok, null).show()
     }
+
+    /** Settings-line label for the persisted TTS voice choice. */
+    private fun currentVoiceLabel(): String =
+        if (store.settings.ttsVoiceName.isBlank()) {
+            getString(R.string.voice_follow_default)
+        } else {
+            store.settings.ttsVoiceName
+        }
 
     // -------------------------------------------------------------------- TTS
 
@@ -667,18 +859,33 @@ class ReaderActivity : BaseActivity() {
             stopTts()
             return
         }
+        ensureTtsReady { speakCurrentPage() }
+    }
+
+    /** Run [action] once the TTS engine is up, creating it if needed. */
+    private fun ensureTtsReady(action: () -> Unit) {
+        if (tts != null && ttsReady) {
+            action()
+            return
+        }
+        val previous = onTtsReady
+        onTtsReady = {
+            previous?.invoke()
+            action()
+        }
         if (tts == null) {
             tts = TextToSpeech(this) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ttsReady = true
                     setupTts()
-                    speakCurrentPage()
+                    val pending = onTtsReady
+                    onTtsReady = null
+                    pending?.invoke()
                 } else {
+                    onTtsReady = null
                     Toast.makeText(this, R.string.tts_no_engine, Toast.LENGTH_SHORT).show()
                 }
             }
-        } else if (ttsReady) {
-            speakCurrentPage()
         }
     }
 
@@ -689,9 +896,11 @@ class ReaderActivity : BaseActivity() {
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
             tts?.setLanguage(Locale.getDefault())
         }
+        applySelectedVoice()
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
+                if (utteranceId == PREVIEW_ID) return // picker preview: never advances pages
                 if (!ttsPlaying || isFinishing) return
                 runOnUiThread {
                     if (!ttsPlaying) return@runOnUiThread
@@ -710,9 +919,119 @@ class ReaderActivity : BaseActivity() {
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
+                if (utteranceId == PREVIEW_ID) return
                 runOnUiThread { stopTts() }
             }
         })
+    }
+
+    // ---------------------------------------------------------- voice picker
+
+    /** Apply the persisted voice choice (Settings.ttsVoiceName), if any. */
+    private fun applySelectedVoice() {
+        val name = store.settings.ttsVoiceName
+        if (name.isBlank()) return
+        try {
+            val voice = tts?.voices?.firstOrNull { it.name == name } ?: return
+            tts?.setVoice(voice)
+        } catch (t: Throwable) {
+            // Engine without voice support: keep the language default.
+        }
+    }
+
+    private fun showVoicePicker() {
+        stopTts()
+        ensureTtsReady {
+            val engine = tts ?: return@ensureTtsReady
+            val all = try {
+                engine.voices?.map { v ->
+                    VoiceInfo(
+                        name = v.name,
+                        language = v.locale?.language ?: "",
+                        country = v.locale?.country ?: "",
+                        isDefault = v.name == engine.defaultVoice?.name,
+                    )
+                } ?: emptyList()
+            } catch (t: Throwable) {
+                emptyList()
+            }
+            val voices = TtsVoiceFilter.select(all)
+            // Row 0 is always "follow the system default"; voices follow.
+            val labels = ArrayList<String>()
+            labels.add(getString(R.string.voice_follow_default))
+            labels.addAll(voiceLabels(voices))
+            val saved = store.settings.ttsVoiceName
+            val checked = when {
+                saved.isBlank() -> 0
+                else -> {
+                    val idx = voices.indexOfFirst { it.name == saved }
+                    if (idx >= 0) {
+                        idx + 1
+                    } else {
+                        val d = voices.indexOfFirst { it.isDefault }
+                        if (d >= 0) d + 1 else 0
+                    }
+                }
+            }
+            val builder = AlertDialog.Builder(this).setTitle(R.string.voice_pick_title)
+            if (!TtsVoiceFilter.hasChinese(all)) {
+                builder.setMessage(R.string.voice_no_chinese)
+            }
+            builder.setSingleChoiceItems(labels.toTypedArray(), checked) { _, which ->
+                if (which == 0) clearVoice() else selectVoice(voices[which - 1])
+            }
+            builder.setPositiveButton(R.string.ok, null)
+            builder.show()
+        }
+    }
+
+    /** Friendly voice labels; same-locale duplicates get the raw id appended. */
+    private fun voiceLabels(voices: List<VoiceInfo>): List<String> {
+        val base = voices.map { v ->
+            val name = try {
+                Locale(v.language, v.country).getDisplayName(Locale.CHINESE)
+            } catch (t: Throwable) {
+                ""
+            }
+            if (name.isBlank() || name == v.name) v.name else name
+        }
+        val counts = base.groupingBy { it }.eachCount()
+        return voices.mapIndexed { i, v ->
+            var label = base[i]
+            if ((counts[label] ?: 0) > 1) label += " · " + v.name
+            if (v.isDefault) label += "（" + getString(R.string.voice_default_tag) + "）"
+            label
+        }
+    }
+
+    private fun selectVoice(v: VoiceInfo) {
+        store.settings.ttsVoiceName = v.name
+        store.saveSettings()
+        applySelectedVoice()
+        speakPreview(TtsVoiceFilter.sampleText(v))
+    }
+
+    private fun clearVoice() {
+        store.settings.ttsVoiceName = ""
+        store.saveSettings()
+        try {
+            val dflt = tts?.defaultVoice
+            if (dflt != null) tts?.setVoice(dflt) else setupTts()
+        } catch (t: Throwable) {
+            // Keep whatever the engine is using.
+        }
+        speakPreview(TtsVoiceFilter.SAMPLE_ZH)
+    }
+
+    private fun speakPreview(text: String) {
+        val engine = tts ?: return
+        val params = Bundle()
+        params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, PREVIEW_ID)
+        try {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, PREVIEW_ID)
+        } catch (t: Throwable) {
+            // Preview is best-effort.
+        }
     }
 
     private fun speakCurrentPage() {

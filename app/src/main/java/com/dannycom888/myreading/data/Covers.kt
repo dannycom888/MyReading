@@ -20,9 +20,10 @@ import java.security.MessageDigest
 
 /**
  * Cover thumbnails cached as PNGs in cacheDir/covers. EPUB/MOBI/UMD →
- * embedded cover, PDF → first page, TXT / no cover → generated title
- * cover. Covers keep their natural aspect ratio, fitted inside
- * [W]×[H]. Call from a background thread.
+ * embedded cover, PDF → first page, TXT / no cover → generated
+ * placeholder (big title + author from the format's metadata, itself
+ * disk-cached under a separate key). Covers keep their natural aspect
+ * ratio, fitted inside [W]×[H]. Call from a background thread.
  *
  * Crash-hardened (v1.0.2): every entry point catches [Throwable] — not
  * just [Exception] — because the original folder-open crash was an
@@ -66,6 +67,22 @@ object Covers {
                 }
                 return CoverResult(real, isReal = true)
             }
+            // No real cover: author-bearing placeholder (v1.0.5), itself
+            // disk-cached under its own key so the author lookup happens
+            // once per book, not on every cold start.
+            val phFile = placeholderCacheFile(context, book)
+            if (phFile.exists()) {
+                val cachedPh = decodeFileCapped(phFile)
+                if (cachedPh != null) return CoverResult(cachedPh, isReal = false)
+            }
+            val generated = generatedCover(book, extractAuthor(context, book))
+            try {
+                phFile.parentFile?.mkdirs()
+                FileOutputStream(phFile).use { generated.compress(Bitmap.CompressFormat.PNG, 90, it) }
+            } catch (t: Throwable) {
+                // Cache failure is fine; the bitmap is still returned.
+            }
+            return CoverResult(generated, isReal = false)
         } catch (t: Throwable) {
             // Even cache lookup / placeholder prep must not kill the caller.
         }
@@ -86,6 +103,43 @@ object Covers {
         // cropped cache entries must not be reused.
         val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size + "|fit2")
         return File(File(context.cacheDir, "covers"), "$key.png")
+    }
+
+    private fun placeholderCacheFile(context: Context, book: BookEntry): File {
+        // "ph1": the v1.0.5 author-bearing placeholder (big title +
+        // author). Placeholders get their OWN key namespace, separate
+        // from the real-cover "fit2" key, so a placeholder can never be
+        // served as a real cover or vice versa; bump the token whenever
+        // the placeholder rendering changes and stale ones regenerate.
+        val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size + "|ph1")
+        return File(File(context.cacheDir, "covers"), "$key.png")
+    }
+
+    /**
+     * Author for the placeholder, from each format's own metadata:
+     * MOBI EXTH 100, EPUB dc:creator, UMD 0x03 section, PDF Info
+     * /Author. TXT has no metadata — empty. Never throws.
+     */
+    private fun extractAuthor(context: Context, book: BookEntry): String {
+        return try {
+            val uri = Uri.parse(book.uriString)
+            val bytes = when (book.format) {
+                BookFormat.TXT -> null
+                else -> readBookBytes(context, uri)
+            } ?: return ""
+            when (book.format) {
+                BookFormat.EPUB -> EpubParser.extractAuthor(bytes)
+                BookFormat.MOBI ->
+                    com.dannycom888.myreading.model.MobiParser.extractAuthor(bytes)
+                BookFormat.UMD ->
+                    com.dannycom888.myreading.model.UmdParser.extractAuthor(bytes)
+                BookFormat.PDF ->
+                    com.dannycom888.myreading.model.PdfMetadata.author(bytes)
+                BookFormat.TXT -> null
+            }.orEmpty().trim()
+        } catch (t: Throwable) {
+            ""
+        }
     }
 
     private fun md5(s: String): String {
@@ -227,14 +281,50 @@ object Covers {
         return Bitmap.createScaledBitmap(src, dims.first, dims.second, true)
     }
 
+    // Mid-to-deep tones only: white bold text must keep strong contrast
+    // on every entry (the old light green / orange washed the title out
+    // at thumbnail size).
     private val PALETTE = intArrayOf(
         0xFF8D6E63.toInt(), 0xFF6D4C41.toInt(), 0xFF546E7A.toInt(), 0xFF5C6BC0.toInt(),
-        0xFF7E57C2.toInt(), 0xFF26A69A.toInt(), 0xFF9CCC65.toInt(), 0xFFFFA726.toInt(),
+        0xFF7E57C2.toInt(), 0xFF00897B.toInt(), 0xFF7CB342.toInt(), 0xFFEF6C00.toInt(),
         0xFFEF5350.toInt(), 0xFF78909C.toInt(),
     )
 
-    /** Plain generated cover: book title (wrapped, centred) on a colour. */
-    fun generatedCover(book: BookEntry): Bitmap {
+    /** Greedy per-character wrap (CJK-friendly) under [maxWidth]. */
+    private fun wrapText(text: String, paint: Paint, maxWidth: Float, maxLines: Int): List<String> {
+        val lines = ArrayList<String>()
+        var line = ""
+        var truncated = false
+        for (ch in text) {
+            if (paint.measureText(line + ch) > maxWidth && line.isNotEmpty()) {
+                lines.add(line)
+                line = ch.toString()
+                if (lines.size >= maxLines) {
+                    truncated = true
+                    break
+                }
+            } else {
+                line += ch
+            }
+        }
+        if (!truncated && line.isNotEmpty() && lines.size < maxLines) lines.add(line)
+        if (truncated && lines.isNotEmpty()) {
+            var last = lines[lines.size - 1]
+            while (last.isNotEmpty() && paint.measureText(last + "…") > maxWidth) {
+                last = last.dropLast(1)
+            }
+            lines[lines.size - 1] = last + "…"
+        }
+        return lines
+    }
+
+    /**
+     * Generated placeholder cover: BIG bold title (sized to fill the
+     * cover, wrapped) with a soft dark shadow for contrast, the author
+     * clearly smaller beneath it, and the format label at the bottom.
+     * [author] empty (e.g. TXT) → title only, as before.
+     */
+    fun generatedCover(book: BookEntry, author: String = ""): Bitmap {
         val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val color = PALETTE[(book.title.hashCode() and Int.MAX_VALUE) % PALETTE.size]
@@ -245,27 +335,66 @@ object Covers {
             strokeWidth = 4f
         }
         canvas.drawRect(RectF(14f, 14f, W - 14f, H - 14f), border)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+
+        val authorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = 0xE6FFFFFF.toInt()
+            textAlign = Paint.Align.CENTER
+            textSize = 29f
+            setShadowLayer(5f, 0f, 2f, 0x88000000.toInt())
+        }
+        val authorLines = if (author.isBlank()) emptyList()
+        else wrapText(author.trim(), authorPaint, W - 64f, 2)
+        val authorLineH = 38f
+        val authorBlockH = if (authorLines.isNotEmpty()) {
+            14f + authorLines.size * authorLineH
+        } else 0f
+
+        // The format label owns the bottom LABEL_ZONE px; the title +
+        // author block must fit entirely in the area above it. Title
+        // auto-fits: start large and shrink (down to MIN_TITLE) until
+        // the wrapped block fits; a pathological title is ellipsised
+        // by wrapText at MAX_TITLE_LINES rather than overflowing.
+        val labelZone = 76f
+        val topZone = 28f
+        val maxBlockH = (H - labelZone) - topZone
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = Color.WHITE
             textAlign = Paint.Align.CENTER
-            textSize = 44f
             isFakeBoldText = true
+            setShadowLayer(7f, 0f, 3f, 0x99000000.toInt())
         }
-        // Greedy per-character wrap for CJK titles.
-        val lines = ArrayList<String>()
-        var line = ""
-        for (ch in book.title) {
-            if (paint.measureText(line + ch) > W - 70 && line.isNotEmpty()) {
-                lines.add(line); line = ch.toString()
-            } else line += ch
-            if (lines.size >= 6) break
+        var titleSize = 78f
+        var titleLines: List<String>
+        while (true) {
+            titlePaint.textSize = titleSize
+            titleLines = wrapText(book.title, titlePaint, W - 52f, 5)
+            val blockFits = titleLines.size * titleSize * 1.28f + authorBlockH <= maxBlockH
+            if (blockFits || titleSize <= 26f) break
+            titleSize -= 4f
         }
-        if (line.isNotEmpty() && lines.size < 6) lines.add(line)
-        var y = H / 2f - (lines.size - 1) * 30f
-        for (l in lines) {
-            canvas.drawText(l, W / 2f, y, paint)
-            y += 60f
+        val titleLineH = titleSize * 1.28f
+
+        // Centre the block inside [topZone, H - labelZone] and clip to
+        // above the label zone as a hard guarantee: no title or author
+        // glyph can ever reach the format label.
+        val blockH = titleLines.size * titleLineH + authorBlockH
+        val areaCentre = (topZone + (H - labelZone)) / 2f
+        canvas.save()
+        canvas.clipRect(0f, 0f, W.toFloat(), H - labelZone + 6f)
+        var baseline = areaCentre - blockH / 2f + titleSize * 0.92f
+        for (l in titleLines) {
+            canvas.drawText(l, W / 2f, baseline, titlePaint)
+            baseline += titleLineH
         }
+        if (authorLines.isNotEmpty()) {
+            baseline += 14f - titleLineH + 29f * 0.92f
+            for (l in authorLines) {
+                canvas.drawText(l, W / 2f, baseline, authorPaint)
+                baseline += authorLineH
+            }
+        }
+        canvas.restore()
+
         val fmt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = 0xCCFFFFFF.toInt()
             textAlign = Paint.Align.CENTER

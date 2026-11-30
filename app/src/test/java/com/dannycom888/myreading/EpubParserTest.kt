@@ -59,6 +59,13 @@ class EpubParserTest {
     }
 
     @Test
+    fun extractAuthorReadsCreatorOnly() {
+        assertEquals("张三", EpubParser.extractAuthor(sampleEpub()))
+        assertNull(EpubParser.extractAuthor(byteArrayOf(1, 2, 3)))
+        assertNull(EpubParser.extractAuthor(ByteArray(0)))
+    }
+
+    @Test
     fun parsesMetadataAndChapters() {
         val book = EpubParser.parse(sampleEpub())
         assertEquals("测试小说", book.title)

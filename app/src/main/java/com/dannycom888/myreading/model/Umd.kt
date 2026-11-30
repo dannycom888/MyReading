@@ -102,6 +102,20 @@ object UmdParser {
         }
     }
 
+    /** Author only (0x03 section in both layouts) — shelf placeholder path. */
+    fun extractAuthor(data: ByteArray): String? {
+        return try {
+            val author = if (isClassic(data)) {
+                readBlocks(data).byType[BLOCK_AUTHOR]?.firstOrNull()?.let { utf16(it) }
+            } else {
+                scanSectioned(data, collectText = false).author
+            }
+            author?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     /**
      * Titles of the chapters the file itself declares (sectioned layout:
      * the 0x84 title table; classic layout: none). Diagnostic/test seam.

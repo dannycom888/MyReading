@@ -33,6 +33,8 @@ data class Settings(
     var marginDp: Int = 20,
     var theme: String = "beige",
     var brightness: Float = -1f, // -1 = follow system
+    var pageTurnMode: String = "curl", // curl = 仿真 / slide = 平移 / none = 无
+    var ttsVoiceName: String = "", // engine voice id; "" = engine default
 )
 
 /**
@@ -82,6 +84,9 @@ class Store(private val dir: File) {
                 "marginDp" -> settings.marginDp = p[1].toIntOrNull() ?: 20
                 "theme" -> settings.theme = p[1]
                 "brightness" -> settings.brightness = p[1].toFloatOrNull() ?: -1f
+                "pageTurn" -> settings.pageTurnMode =
+                    p[1].takeIf { it == "curl" || it == "slide" || it == "none" } ?: "curl"
+                "ttsVoice" -> settings.ttsVoiceName = dec(p[1])
             }
         }
         books = readLines("library.txt").mapNotNull { line ->
@@ -142,6 +147,8 @@ class Store(private val dir: File) {
                 "marginDp\t${s.marginDp}",
                 "theme\t${s.theme}",
                 "brightness\t${s.brightness}",
+                "pageTurn\t${s.pageTurnMode}",
+                "ttsVoice\t${enc(s.ttsVoiceName)}",
             )
         )
     }

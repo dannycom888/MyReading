@@ -226,6 +226,20 @@ object MobiParser {
         return MobiBook(title, author, text, findCover(db, 1 + h.textRecords))
     }
 
+    /** Author only (EXTH 100) — shelf placeholder path. Never throws. */
+    fun extractAuthor(data: ByteArray): String? {
+        return try {
+            val db = palmDb(data)
+            if (db.recordOffsets.isEmpty()) return null
+            val h = parseHeaders(db.record(0))
+            val charsetName = if (h.encoding == 65001) Charsets.UTF_8
+            else java.nio.charset.Charset.forName("windows-1252")
+            h.exth[100]?.let { String(it, charsetName) }?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     /** Cover bytes only — shelf path. Never throws on DRM (cover is metadata). */
     fun extractCover(data: ByteArray): ByteArray? {
         return try {
