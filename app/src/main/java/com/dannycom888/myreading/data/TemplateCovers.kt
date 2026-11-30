@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import com.dannycom888.myreading.model.BookEntry
 import com.dannycom888.myreading.model.CoverHash
+import com.dannycom888.myreading.model.CoverPassPlanner
 import com.dannycom888.myreading.model.CoverPrint
 import com.dannycom888.myreading.model.TemplateGroups
 import java.io.File
@@ -40,8 +41,7 @@ object TemplateCovers {
     private var templates: Set<String> = emptySet()
 
     /** Cache identity of a book, same components as the cover cache keys. */
-    fun identityOf(book: BookEntry): String =
-        book.uriString + "|" + book.lastModified + "|" + book.size
+    fun identityOf(book: BookEntry): String = CoverPassPlanner.identityOf(book)
 
     fun isTemplate(context: Context, identity: String): Boolean {
         return try {
@@ -51,6 +51,44 @@ object TemplateCovers {
             }
         } catch (t: Throwable) {
             false
+        }
+    }
+
+    /**
+     * Template check that NEVER touches disk: false until the
+     * registry has been loaded (by any background path — the cover
+     * pool, or the v1.0.8 library pass warming it up). Safe to call
+     * on the UI thread; once loaded it is a pure in-memory lookup.
+     * Used by the shelf's memory-cache staleness guard, where a
+     * not-yet-loaded registry simply means "old behaviour".
+     */
+    fun isTemplateIfLoaded(identity: String): Boolean {
+        if (!loaded) return false
+        return try {
+            synchronized(lock) { identity in templates }
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** Snapshot of every fingerprinted identity (background thread). */
+    fun registeredIdentities(context: Context): Set<String> {
+        return try {
+            synchronized(lock) {
+                ensureLoaded(context)
+                HashSet(prints.keys)
+            }
+        } catch (t: Throwable) {
+            emptySet()
+        }
+    }
+
+    /** Load the registry now, off the UI thread. Best-effort. */
+    fun warmUp(context: Context) {
+        try {
+            synchronized(lock) { ensureLoaded(context) }
+        } catch (t: Throwable) {
+            // The first real query loads it anyway.
         }
     }
 

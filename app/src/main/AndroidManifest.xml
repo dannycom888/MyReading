@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- My Reading: NO permissions at all. No INTERNET. Books are read
-         through a user-picked folder (SAF); TTS uses the system engine.
-         Book files are never modified or deleted. -->
+    <!-- My Reading: exactly ONE permission — INTERNET, added in
+         v1.0.8 at the user's explicit choice for the in-app
+         long-press translation popup (Google Translate). Everything
+         else stays permission-free: books are read through a
+         user-picked folder (SAF), TTS uses the system engine, and
+         book files are never modified or deleted. -->
+
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="true"

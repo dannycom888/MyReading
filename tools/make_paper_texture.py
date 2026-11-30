@@ -4,9 +4,12 @@
 Procedurally generated — no external/stock image. Same recipe family as
 the approved icon page texture in icon/make_icon_v19.py (final version):
 
-- base RGB (250,243,218)
+- base RGB (241,230,190) — v2: centre pulled down toward the edge
+  tone so the page reads as one even colour (no bright spotlight in
+  the middle; user-approved 2026-11-29)
 - very soft, slightly deeper warm edges toward (233,216,168)
-  (smoothstep over the normalised distance to the frame edge)
+  (smoothstep over the normalised distance to the frame edge,
+  falloff divisor 0.9)
 - very subtle multi-scale blurred-noise mottling
   (x0.972-1.02, x0.986-1.012, x0.992-1.008 — about +/-2%)
 
@@ -47,10 +50,10 @@ yy, xx = np.mgrid[0:H, 0:W]
 u = xx / max(1, W - 1)
 v = yy / max(1, H - 1)
 dedge = np.minimum(np.minimum(u, 1 - u), np.minimum(v, 1 - v)) * 2
-edge = np.clip(dedge / 0.75, 0, 1)
+edge = np.clip(dedge / 0.9, 0, 1)
 edge = edge * edge * (3 - 2 * edge)
 
-base_col = np.array([250, 243, 218], dtype=np.float32)
+base_col = np.array([241, 230, 190], dtype=np.float32)
 stain_col = np.array([233, 216, 168], dtype=np.float32)
 tex = np.zeros((H, W, 3), dtype=np.float32)
 for c in range(3):

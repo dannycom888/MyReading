@@ -64,6 +64,13 @@ class PageCurlView(context: Context) : View(context) {
         fun renderPage(chapter: Int, page: Int): Bitmap?
         fun commitTurn(target: Pair<Int, Int>)
         fun onCenterTap()
+
+        /**
+         * A still long-press on the page (v1.0.8): the visible page
+         * here is a bitmap, so the host drops into text-selection
+         * mode (plain text page) and the curl view hides.
+         */
+        fun onLongPressSelect()
     }
 
     var host: Host? = null
@@ -85,6 +92,23 @@ class PageCurlView(context: Context) : View(context) {
     private var downTime = 0L
     private var animator: ValueAnimator? = null
     private var velocityTracker: VelocityTracker? = null
+
+    /**
+     * Still-press detector for text selection: posted on DOWN,
+     * cancelled by any drag or release. When it fires the gesture is
+     * swallowed (state DEAD) so the lift that follows cannot also
+     * count as a tap/flick, and the host switches to selection mode.
+     */
+    private val longPressRunnable = Runnable {
+        if (state == State.PENDING) {
+            state = State.DEAD
+            host?.onLongPressSelect()
+        }
+    }
+
+    private companion object {
+        const val LONG_PRESS_MS = 500L
+    }
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
     private fun touchSlop(): Float = dp(10f)
@@ -108,6 +132,10 @@ class PageCurlView(context: Context) : View(context) {
                 velocityTracker = VelocityTracker.obtain()
                 velocityTracker?.addMovement(event)
                 state = State.PENDING
+                // Selection long-press: fires only if the finger is
+                // still down and has not become a drag by then.
+                removeCallbacks(longPressRunnable)
+                postDelayed(longPressRunnable, LONG_PRESS_MS)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -115,6 +143,7 @@ class PageCurlView(context: Context) : View(context) {
                 when (state) {
                     State.PENDING -> {
                         if (hypot(event.x - downX, event.y - downY) > touchSlop()) {
+                            removeCallbacks(longPressRunnable)
                             val d = if (event.x < downX) 1 else -1
                             state = if (beginTurn(d, downY)) State.DRAGGING else State.DEAD
                             if (state == State.DRAGGING) updateDrag(event.x, event.y)
@@ -126,6 +155,7 @@ class PageCurlView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                removeCallbacks(longPressRunnable)
                 velocityTracker?.addMovement(event)
                 velocityTracker?.computeCurrentVelocity(1000)
                 val (vx, vy) = effectiveVelocity(event)
@@ -180,6 +210,7 @@ class PageCurlView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPressRunnable)
                 velocityTracker?.recycle()
                 velocityTracker = null
                 if (state == State.DRAGGING) {

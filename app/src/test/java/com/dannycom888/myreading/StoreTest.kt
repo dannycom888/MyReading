@@ -71,12 +71,93 @@ class StoreTest {
     }
 
     @Test
+    fun scrollPageTurnModeRoundTrips() {
+        val dir = Files.createTempDirectory("myreading-store6").toFile()
+        try {
+            val s1 = Store(dir)
+            s1.settings.pageTurnMode = "scroll"
+            s1.saveSettings()
+            assertEquals("scroll", Store(dir).settings.pageTurnMode)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fontChoiceRoundTrips() {
+        val dir = Files.createTempDirectory("myreading-store7").toFile()
+        try {
+            val s1 = Store(dir)
+            // Fresh install: bundled Kai is the default mode.
+            assertEquals("kai", s1.settings.fontMode)
+            assertEquals("", s1.settings.externalFontName)
+            s1.settings.fontMode = "external"
+            s1.settings.externalFontName = "方正楷体.ttf"
+            s1.saveSettings()
+            val s2 = Store(dir)
+            assertEquals("external", s2.settings.fontMode)
+            assertEquals("方正楷体.ttf", s2.settings.externalFontName)
+            // The legacy mirror follows the mode.
+            assertEquals(false, s2.settings.useKaiFont)
+            s2.settings.fontMode = "system"
+            s2.saveSettings()
+            val s3 = Store(dir)
+            assertEquals("system", s3.settings.fontMode)
+            assertEquals(false, s3.settings.useKaiFont)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fontModeMigratesFromLegacyFlag() {
+        val dir = Files.createTempDirectory("myreading-store8").toFile()
+        try {
+            // A pre-v1.0.8 settings file: only the useKaiFont flag.
+            File(dir, "settings.txt").writeText("useKaiFont\t0\n")
+            assertEquals("system", Store(dir).settings.fontMode)
+            File(dir, "settings.txt").writeText("useKaiFont\t1\n")
+            assertEquals("kai", Store(dir).settings.fontMode)
+            // An unknown stored mode is ignored, migration applies.
+            File(dir, "settings.txt").writeText("useKaiFont\t0\nfontMode\tbogus\n")
+            assertEquals("system", Store(dir).settings.fontMode)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun unknownPageTurnModeFallsBackToCurl() {
         val dir = Files.createTempDirectory("myreading-store4").toFile()
         try {
             File(dir, "settings.txt").writeText("pageTurn\tbogus\n")
             val s = Store(dir)
             assertEquals("curl", s.settings.pageTurnMode)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lastReadMarkerRoundTrips() {
+        val dir = Files.createTempDirectory("myreading-store5").toFile()
+        try {
+            val uri = "content://tree/primary%3ABook/恐怖/鬼葬.umd"
+            val s1 = Store(dir)
+            assertEquals("", s1.settings.lastReadUri)
+            s1.markLastRead(uri)
+            assertEquals(uri, s1.settings.lastReadUri)
+            // Persisted: a fresh Store (next launch) sees the marker.
+            val s2 = Store(dir)
+            assertEquals(uri, s2.settings.lastReadUri)
+            // Re-marking the same book and marking "nothing" are no-ops.
+            s2.markLastRead(uri)
+            s2.markLastRead("")
+            assertEquals(uri, Store(dir).settings.lastReadUri)
+            // A different book takes over as last read.
+            val other = "content://tree/primary%3ABook/教学/手册.pdf"
+            s2.markLastRead(other)
+            assertEquals(other, Store(dir).settings.lastReadUri)
         } finally {
             dir.deleteRecursively()
         }

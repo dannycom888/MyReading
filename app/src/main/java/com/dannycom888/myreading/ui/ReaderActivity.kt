@@ -1,6 +1,9 @@
 package com.dannycom888.myreading.ui
 
 import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -10,10 +13,16 @@ import android.net.Uri
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.text.Selection
+import android.text.Spannable
 import android.util.TypedValue
+import android.view.ActionMode
 import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
@@ -22,6 +31,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -29,14 +39,20 @@ import com.dannycom888.myreading.R
 import com.dannycom888.myreading.data.Bookmark
 import com.dannycom888.myreading.data.Progress
 import com.dannycom888.myreading.data.Store
+import com.dannycom888.myreading.data.Translator
 import com.dannycom888.myreading.model.BookFormat
 import com.dannycom888.myreading.model.Chapter
 import com.dannycom888.myreading.model.ChapterSplitter
 import com.dannycom888.myreading.model.EpubParser
+import com.dannycom888.myreading.model.FontChoice
 import com.dannycom888.myreading.model.LangDetect
 import com.dannycom888.myreading.model.LineMeasurer
 import com.dannycom888.myreading.model.Paginator
+import com.dannycom888.myreading.model.ReadingLayout
+import com.dannycom888.myreading.model.ScrollMath
 import com.dannycom888.myreading.model.TextCodec
+import com.dannycom888.myreading.model.TranslateLogic
+import com.dannycom888.myreading.model.TranslateOutcome
 import com.dannycom888.myreading.model.TtsVoiceFilter
 import com.dannycom888.myreading.model.VoiceInfo
 import java.text.SimpleDateFormat
@@ -48,14 +64,26 @@ import kotlin.concurrent.thread
  * TXT / EPUB text reader. Progress is a (chapterIndex, charOffset) pair —
  * pagination is recomputed from the offset whenever font settings change,
  * so the reading place survives every settings change.
+ *
+ * Two layouts share that position model (Feature 5, v1.0.8): page
+ * mode (portrait 翻页动画： 仿真/平移/无） and scroll mode — the
+ * whole chapter in one continuous upward scroll — which takes
+ * over automatically in landscape, or in both orientations when
+ * the user picks 滚动. Switching layouts (rotation, settings)
+ * re-anchors at the same char offset; see ReadingLayout for the
+ * decision and ScrollMath for the scroll offset arithmetic.
  */
 class ReaderActivity : BaseActivity() {
 
     private lateinit var store: Store
     private lateinit var pageView: TextView
+    private lateinit var scrollView: FlowScrollView
+    private lateinit var scrollText: TextView
     private lateinit var curlView: PageCurlView
     private lateinit var statusView: TextView
     private lateinit var menuBar: LinearLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var titleView: TextView
     private lateinit var slider: SeekBar
     private lateinit var ttsBtn: TextView
     private lateinit var loadingView: View
@@ -71,6 +99,32 @@ class ReaderActivity : BaseActivity() {
     private var loaded = false
     private var menuVisible = false
 
+    // ---- scroll reading (Feature 5, v1.0.8) ----
+    /** True while the chapter flows as one continuous scroll. */
+    private var scrollMode = false
+
+    /** Orientation seen at create / last configuration change. */
+    private var lastLandscape = false
+
+    /**
+     * Line table of the chapter on the scroll view, derived from
+     * its Layout after each chapter load: line-start char offsets
+     * and line-top content Ys. Every scroll⇄offset mapping goes
+     * through ScrollMath over these two arrays.
+     */
+    private var scrollLineStarts = IntArray(0)
+    private var scrollLineTops = IntArray(0)
+
+    /** Throttle for progress writes from the scroll listener. */
+    private var lastScrollSaveMs = 0L
+
+    /** Chapter-local [start, end) of the TTS chunk being spoken. */
+    private var ttsChunkStart = 0
+    private var ttsChunkEnd = 0
+
+    /** The open 阅读设置 dialog, so the font picker can dismiss it. */
+    private var settingsDialog: AlertDialog? = null
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var ttsPlaying = false
@@ -79,6 +133,15 @@ class ReaderActivity : BaseActivity() {
     private companion object {
         /** Utterance id for voice-picker previews (never a book page). */
         const val PREVIEW_ID = "voice-preview"
+
+        /** Menu id of our 翻译 item in the selection toolbar. */
+        const val MENU_TRANSLATE_ID = 1001
+
+        /** Activity-result code for the external-font SAF picker. */
+        const val REQ_PICK_FONT = 7331
+
+        /** TTS chunk size in scroll mode (~one page of speech). */
+        const val TTS_CHUNK_CHARS = 700
 
         /**
          * Largest EPUB opened through the non-seekable stream
@@ -102,6 +165,7 @@ class ReaderActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(filesDir)
+        lastLandscape = isLandscape()
         bookUri = intent.getStringExtra(MainActivity.EXTRA_BOOK_URI).orEmpty()
         val book = store.books.firstOrNull { it.uriString == bookUri }
         bookTitle = book?.title ?: getString(R.string.app_name)
@@ -113,10 +177,44 @@ class ReaderActivity : BaseActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun buildUi() {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         pageView = TextView(this).apply {
             gravity = Gravity.TOP or Gravity.START
+            // Long-press translation (v1.0.8): the framework owns
+            // word selection and the draggable handles; the
+            // selection toolbar gains our 翻译 item via the
+            // callback. Our touch listener below only OBSERVES the
+            // gesture for tap/swipe page turns — it must not
+            // consume ACTION_DOWN or selection never starts.
+            setTextIsSelectable(true)
+            customSelectionActionModeCallback = makeSelectionCallback(this)
             setOnTouchListener { _, ev -> onPageTouch(ev) }
+        }
+        // Scroll reader (Feature 5): the whole chapter in one
+        // selectable TextView inside a scroll view. Hidden unless
+        // the layout decision (ReadingLayout) puts us in scroll
+        // mode — landscape, or the 滚动 page-turn choice.
+        scrollText = TextView(this).apply {
+            gravity = Gravity.TOP or Gravity.START
+            setTextIsSelectable(true)
+            customSelectionActionModeCallback = makeSelectionCallback(this)
+            // Observe-only: a plain tap toggles the menu; scrolling
+            // and selection keep the gesture stream (never consume).
+            setOnTouchListener { _, ev -> onScrollTextTouch(ev) }
+        }
+        scrollView = FlowScrollView(this).apply {
+            visibility = View.GONE
+            isFillViewport = true
+            addView(
+                scrollText,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            onScrolled = { onScrollSettled() }
+            onOverscrollTop = { flowChapter(ScrollMath.Edge.TOP) }
+            onOverscrollBottom = { flowChapter(ScrollMath.Edge.BOTTOM) }
         }
         curlView = PageCurlView(this).apply { host = curlHost }
         val pageStack = FrameLayout(this).apply {
@@ -125,6 +223,12 @@ class ReaderActivity : BaseActivity() {
             )
             addView(
                 pageView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            addView(
+                scrollView,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
                 )
@@ -158,13 +262,13 @@ class ReaderActivity : BaseActivity() {
                 )
             )
         }
-        root.addView(pageStack)
+        content.addView(pageStack)
 
         statusView = TextView(this).apply {
             textSize = 12f
             setPadding(dp(12), dp(3), dp(12), dp(3))
         }
-        root.addView(statusView)
+        content.addView(statusView)
 
         menuBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -196,7 +300,57 @@ class ReaderActivity : BaseActivity() {
         row.addView(barButton(R.string.settings) { showSettings() })
         row.addView(barButton(R.string.exit) { finish() })
         menuBar.addView(row)
-        root.addView(menuBar)
+        content.addView(menuBar)
+
+        // Top info bar (Feature 6, v1.0.8 — Moon+ behaviour the
+        // user asked for): an OVERLAY at the top of the frame,
+        // shown and hidden together with the bottom menu bar by
+        // toggleMenu(). Being an overlay it never resizes the
+        // page stack, so the text underneath does not move or
+        // repaginate when it appears. Left: back to the shelf
+        // (same effect as the menu's 退出 — finish()); right of
+        // it: the book's title, one line, ellipsised.
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(0xEE333333.toInt())
+        }
+        topBar.addView(TextView(this).apply {
+            setText(R.string.back_to_shelf)
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnClickListener { finish() }
+        })
+        titleView = TextView(this).apply {
+            text = bookTitle
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        }
+        topBar.addView(titleView)
+
+        val root = FrameLayout(this)
+        root.addView(
+            content,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        root.addView(
+            topBar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        )
         setContentView(root)
         applyReadingStyle()
         updatePageTurnUi()
@@ -205,12 +359,280 @@ class ReaderActivity : BaseActivity() {
     /** Curl overlay is only live in 仿真 mode; other modes use pageView. */
     private fun updatePageTurnUi() {
         if (!::curlView.isInitialized) return
+        // Scroll mode owns the stack: the curl overlay stays down.
+        if (scrollMode) {
+            curlView.reset()
+            curlView.visibility = View.GONE
+            return
+        }
+        // A mode switch always lands back on the normal page view.
+        selectMode = false
         if (store.settings.pageTurnMode == "curl") {
             curlView.visibility = View.VISIBLE
         } else {
             curlView.reset()
             curlView.visibility = View.GONE
         }
+    }
+
+    // ------------------------------------------------- layout / scroll mode
+
+    private fun isLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    /** The layout the current orientation + settings call for. */
+    private fun wantsScroll(): Boolean =
+        ReadingLayout.useScroll(isLandscape(), store.settings.pageTurnMode)
+
+    /**
+     * Switch between page mode and scroll mode, anchoring at the
+     * global char offset [anchorGlobal] so the reading place is
+     * identical on both sides of the switch.
+     */
+    private fun applyScrollMode(scroll: Boolean, anchorGlobal: Int) {
+        if (!loaded || chapters.isEmpty()) {
+            scrollMode = scroll
+            return
+        }
+        scrollMode = scroll
+        selectMode = false
+        clearPageSelection()
+        if (scroll) {
+            curlView.reset()
+            curlView.visibility = View.GONE
+            pageView.visibility = View.GONE
+            scrollView.visibility = View.VISIBLE
+            val idx = chapterIndexFor(anchorGlobal)
+            showScrollChapter(idx, anchorGlobal - chapters[idx].start, toBottom = false)
+        } else {
+            scrollView.visibility = View.GONE
+            pageView.visibility = View.VISIBLE
+            updatePageTurnUi()
+            val idx = chapterIndexFor(anchorGlobal)
+            val local = anchorGlobal - chapters[idx].start
+            // The page view was GONE (zero size) or is about to be
+            // resized: paginate only once it has real dimensions.
+            afterLayout(pageView) {
+                if (scrollMode || isFinishing) return@afterLayout
+                repaginate()
+                displayChapter(idx, local)
+                computeTotalPages()
+            }
+        }
+    }
+
+    /**
+     * Run [action] on the next global layout of [view] — the first
+     * one after whatever text/visibility/size change prompted this
+     * call, so geometry read inside is the settled geometry.
+     */
+    private fun afterLayout(view: View, action: () -> Unit) {
+        view.viewTreeObserver.addOnGlobalLayoutListener(
+            object : ViewTreeObserver.OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    if (view.width <= 0 || view.height <= 0) return
+                    view.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                    action()
+                }
+            }
+        )
+    }
+
+    /**
+     * Rotation (the manifest's configChanges keeps this activity
+     * alive): an orientation flip re-runs the layout decision.
+     * Scroll⇄page switches anchor at the current char offset;
+     * staying in one layout just re-derives the display at the new
+     * width — the place never moves and the book never restarts.
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val land = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (land == lastLandscape) return
+        lastLandscape = land
+        if (!loaded || chapters.isEmpty()) return
+        val keep = currentOffset()
+        stopTts()
+        val should = wantsScroll()
+        when {
+            should != scrollMode -> applyScrollMode(should, keep)
+            scrollMode -> showScrollChapter(chapter, keep - chapters[chapter].start, false)
+            else -> {
+                // Same layout, new width: repaginate at the settled size.
+                val idx = chapterIndexFor(keep)
+                val local = keep - chapters[idx].start
+                afterLayout(pageView) {
+                    if (scrollMode || isFinishing) return@afterLayout
+                    repaginate()
+                    displayChapter(idx, local)
+                    computeTotalPages()
+                }
+            }
+        }
+    }
+
+    /** The 翻页动画 choice changed in settings. */
+    private fun onPageTurnModeChanged() {
+        if (!loaded || chapters.isEmpty()) {
+            updatePageTurnUi()
+            return
+        }
+        val should = wantsScroll()
+        if (should != scrollMode) {
+            stopTts()
+            applyScrollMode(should, currentOffset())
+        } else {
+            updatePageTurnUi()
+        }
+    }
+
+    /** Chapter index containing global offset [t]. */
+    private fun chapterIndexFor(t: Int): Int {
+        var idx = chapters.indexOfLast { it.start <= t }
+        if (idx < 0) idx = 0
+        return idx.coerceIn(0, maxOf(0, chapters.size - 1))
+    }
+
+    /** Show chapter [chIdx] at chapter-local offset [localOffset], in the active layout. */
+    private fun displayChapter(chIdx: Int, localOffset: Int) {
+        if (chIdx !in chapters.indices) return
+        if (scrollMode) {
+            showScrollChapter(chIdx, localOffset, toBottom = false)
+        } else {
+            chapter = chIdx
+            page = paginator().pageIndexForOffset(pageStarts(chIdx), localOffset)
+            showPage()
+        }
+    }
+
+    /** Re-render at the current position after a style-only change. */
+    private fun redisplayAtCurrent() {
+        if (!loaded || chapters.isEmpty()) return
+        val keep = currentOffset()
+        val idx = chapterIndexFor(keep)
+        displayChapter(idx, keep - chapters[idx].start)
+    }
+
+    /** Global char offset of the current reading position, either layout. */
+    private fun currentOffset(): Int {
+        if (!loaded || chapters.isEmpty()) return 0
+        return if (scrollMode) {
+            chapters[chapter].start + firstVisibleLocalOffset()
+        } else {
+            globalOffset()
+        }
+    }
+
+    // ------------------------------------------------------- scroll display
+
+    /**
+     * Load chapter [chIdx] into the scroll view and position it at
+     * chapter-local offset [localOffset] (or at the chapter's end
+     * when [toBottom] — flowing backwards into a chapter lands on
+     * its last lines, the way turning back a page would).
+     */
+    private fun showScrollChapter(chIdx: Int, localOffset: Int, toBottom: Boolean) {
+        if (!loaded || chIdx !in chapters.indices) return
+        chapter = chIdx
+        clearScrollSelection()
+        scrollText.text = chapterText()
+        scrollLineStarts = IntArray(0)
+        scrollLineTops = IntArray(0)
+        scrollView.scrollTo(0, 0)
+        afterLayout(scrollText) {
+            // The user may have flowed on or rotated meanwhile.
+            if (!scrollMode || chapter != chIdx || isFinishing) return@afterLayout
+            captureScrollLines()
+            if (toBottom) {
+                scrollView.scrollTo(0, maxScrollY())
+            } else {
+                scrollToLocalOffset(localOffset)
+            }
+            updateStatus()
+            saveProgress()
+        }
+    }
+
+    /** Snapshot the scroll view's line table from its Layout. */
+    private fun captureScrollLines() {
+        val layout = scrollText.layout
+        if (layout == null || layout.lineCount == 0) {
+            scrollLineStarts = IntArray(0)
+            scrollLineTops = IntArray(0)
+            return
+        }
+        val padTop = scrollText.paddingTop
+        scrollLineStarts = IntArray(layout.lineCount) { layout.getLineStart(it) }
+        scrollLineTops = IntArray(layout.lineCount) { padTop + layout.getLineTop(it) }
+    }
+
+    private fun maxScrollY(): Int =
+        (scrollText.height - scrollView.height).coerceAtLeast(0)
+
+    /** Scroll so the line holding chapter-local [localOffset] is at the top. */
+    private fun scrollToLocalOffset(localOffset: Int) {
+        if (scrollLineStarts.isEmpty()) return
+        val line = ScrollMath.lineIndexForOffset(scrollLineStarts, localOffset)
+        val y = ScrollMath.offsetForLine(scrollLineTops, line)
+        scrollView.scrollTo(0, y.coerceIn(0, maxScrollY()))
+    }
+
+    /** Chapter-local char offset of the first visible line. */
+    private fun firstVisibleLocalOffset(): Int {
+        if (scrollLineStarts.isEmpty() || scrollLineTops.isEmpty()) return 0
+        val line = ScrollMath.lineIndexForTop(scrollLineTops, scrollView.scrollY)
+        return ScrollMath.offsetForLine(scrollLineStarts, line)
+            .coerceIn(0, chapterLength())
+    }
+
+    /** Overscroll at a chapter edge: flow into the adjacent chapter. */
+    private fun flowChapter(edge: ScrollMath.Edge) {
+        if (!scrollMode || !loaded || chapters.isEmpty()) return
+        val next = ScrollMath.chapterAt(edge, chapter, chapters.size) ?: return
+        stopTts()
+        when (edge) {
+            ScrollMath.Edge.BOTTOM -> showScrollChapter(next, 0, toBottom = false)
+            ScrollMath.Edge.TOP -> showScrollChapter(next, 0, toBottom = true)
+        }
+    }
+
+    /** Scroll listener: keep the status line and saved progress current. */
+    private fun onScrollSettled() {
+        if (!scrollMode || !loaded || chapters.isEmpty()) return
+        updateStatus()
+        val now = System.currentTimeMillis()
+        if (now - lastScrollSaveMs > 2000) {
+            lastScrollSaveMs = now
+            saveProgress()
+        }
+    }
+
+    private fun hasScrollSelection(): Boolean =
+        scrollText.selectionStart >= 0 && scrollText.selectionEnd > scrollText.selectionStart
+
+    private fun clearScrollSelection() {
+        val t = scrollText.text
+        if (t is Spannable) Selection.removeSelection(t)
+    }
+
+    /** Observe-only touch on the scroll text: a plain tap toggles the menu. */
+    private fun onScrollTextTouch(ev: MotionEvent): Boolean {
+        when (ev.action) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x; downY = ev.y; downTime = System.currentTimeMillis()
+            }
+            MotionEvent.ACTION_UP -> {
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                val dt = System.currentTimeMillis() - downTime
+                if (!hasScrollSelection() &&
+                    kotlin.math.abs(dx) < dp(12) && kotlin.math.abs(dy) < dp(12) && dt < 400
+                ) {
+                    toggleMenu()
+                }
+            }
+        }
+        return false
     }
 
     private fun barButton(resId: Int, action: () -> Unit): TextView =
@@ -331,14 +753,35 @@ class ReaderActivity : BaseActivity() {
             val saved = store.progress[bookUri]
             chapter = (saved?.chapterIndex ?: 0).coerceIn(0, maxOf(0, chapters.size - 1))
             loaded = true
+            // The loader may have replaced bookTitle with the
+            // book's embedded title (EPUB/MOBI/UMD): refresh the
+            // top info bar so it shows the real title.
+            if (::titleView.isInitialized) titleView.text = bookTitle
+            // v1.0.8 auto-open marker: only a book that actually
+            // loaded becomes "last read" — a failed open must not
+            // trap the next launch into retrying a broken book.
+            try {
+                store.markLastRead(bookUri)
+            } catch (t: Throwable) {
+                // Best-effort; never fail a good load over it.
+            }
             pageView.post {
                 try {
-                    repaginate()
-                    val local = ((saved?.charOffset ?: 0) - chapters[chapter].start)
-                        .coerceIn(0, chapterLength())
-                    page = paginator().pageIndexForOffset(pageStarts(chapter), local)
-                    showPage()
-                    computeTotalPages()
+                    val savedGlobal = (saved?.charOffset ?: 0)
+                        .coerceIn(0, maxOf(0, fullText.length - 1))
+                    if (wantsScroll()) {
+                        // Landscape (or the 滚动 choice): the book
+                        // opens straight into scroll reading at the
+                        // saved offset.
+                        applyScrollMode(true, savedGlobal)
+                    } else {
+                        repaginate()
+                        val local = (savedGlobal - chapters[chapter].start)
+                            .coerceIn(0, chapterLength())
+                        page = paginator().pageIndexForOffset(pageStarts(chapter), local)
+                        showPage()
+                        computeTotalPages()
+                    }
                 } catch (t: Throwable) {
                     failOut()
                 }
@@ -381,7 +824,7 @@ class ReaderActivity : BaseActivity() {
 
     private fun paint(): Paint {
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        p.typeface = Fonts.body(this, store.settings.useKaiFont)
+        p.typeface = Fonts.body(this, store.settings)
         p.textSize = store.settings.fontSizeSp * resources.displayMetrics.scaledDensity
         return p
     }
@@ -411,6 +854,8 @@ class ReaderActivity : BaseActivity() {
     }
 
     private fun computeTotalPages() {
+        // Scroll mode anchors on percent; page counts are page-mode only.
+        if (scrollMode) return
         val snapshotChapters = chapters
         val snapshotText = fullText
         thread {
@@ -437,12 +882,8 @@ class ReaderActivity : BaseActivity() {
 
     private fun gotoGlobalOffset(target: Int) {
         val t = target.coerceIn(0, maxOf(0, fullText.length - 1))
-        var idx = chapters.indexOfLast { it.start <= t }
-        if (idx < 0) idx = 0
-        chapter = idx
-        val local = t - chapters[chapter].start
-        page = paginator().pageIndexForOffset(pageStarts(chapter), local)
-        showPage()
+        val idx = chapterIndexFor(t)
+        displayChapter(idx, t - chapters[idx].start)
     }
 
     // ---------------------------------------------------------------- display
@@ -477,11 +918,28 @@ class ReaderActivity : BaseActivity() {
         pageView.setTextColor(colors.fg)
         statusView.setBackgroundColor(colors.bg)
         statusView.setTextColor(colors.fg)
-        pageView.typeface = Fonts.body(this, s.useKaiFont)
+        pageView.typeface = Fonts.body(this, s)
         pageView.textSize = s.fontSizeSp
         pageView.setLineSpacing(0f, s.lineSpacing)
         pageView.setPadding(dp(s.marginDp), dp(12), dp(s.marginDp), dp(12))
         if (::curlView.isInitialized) curlView.backTint = colors.bg
+        // The scroll page is the same paper, same type — only the
+        // bottom padding grows, so a chapter's last line can rest
+        // clear of the status bar.
+        if (::scrollText.isInitialized) {
+            if (s.theme == "beige") {
+                scrollText.background = android.graphics.drawable.BitmapDrawable(
+                    resources, paperBitmap()
+                )
+            } else {
+                scrollText.setBackgroundColor(colors.bg)
+            }
+            scrollText.setTextColor(colors.fg)
+            scrollText.typeface = Fonts.body(this, s)
+            scrollText.textSize = s.fontSizeSp
+            scrollText.setLineSpacing(0f, s.lineSpacing)
+            scrollText.setPadding(dp(s.marginDp), dp(12), dp(s.marginDp), dp(36))
+        }
     }
 
     private fun showPage() {
@@ -502,20 +960,26 @@ class ReaderActivity : BaseActivity() {
     private fun updateStatus() {
         if (!loaded || chapters.isEmpty()) return
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        val pct = if (fullText.isEmpty()) 0.0 else globalOffset() * 100.0 / fullText.length
-        val total = if (totalPages > 0) totalPages else pageStarts(chapter).size
-        statusView.text = "%s   %s (%d/%d)   %.2f%%".format(
-            time, chapters[chapter].title, page + 1, total, pct
-        )
+        val pct = if (fullText.isEmpty()) 0.0 else currentOffset() * 100.0 / fullText.length
+        statusView.text = if (scrollMode) {
+            // No page numbers while scrolling: chapter + percent anchor it.
+            "%s   %s   %.2f%%".format(time, chapters[chapter].title, pct)
+        } else {
+            val total = if (totalPages > 0) totalPages else pageStarts(chapter).size
+            "%s   %s (%d/%d)   %.2f%%".format(
+                time, chapters[chapter].title, page + 1, total, pct
+            )
+        }
         slider.progress = (pct * 10).toInt().coerceIn(0, 1000)
     }
 
     private fun saveProgress() {
         if (!loaded || fullText.isEmpty()) return
-        val pct = globalOffset() * 100.0 / fullText.length
+        val offset = currentOffset()
+        val pct = offset * 100.0 / fullText.length
         store.progress[bookUri] = Progress(
             chapterIndex = chapter,
-            charOffset = globalOffset(),
+            charOffset = offset,
             percent = pct,
         )
         store.saveProgress()
@@ -531,9 +995,26 @@ class ReaderActivity : BaseActivity() {
         when (ev.action) {
             MotionEvent.ACTION_DOWN -> {
                 downX = ev.x; downY = ev.y; downTime = System.currentTimeMillis()
-                return true
+                // Not consumed: a selectable TextView is
+                // long-clickable, so it keeps the gesture stream
+                // itself, and its own handling (long-press word
+                // pick, handle drags) must see every event.
+                return false
             }
             MotionEvent.ACTION_UP -> {
+                // A live selection (long-press pick or a handle
+                // drag just ended): the gesture belongs to the
+                // selection machinery — never turn a page or
+                // toggle the menu under it.
+                if (hasPageSelection()) return false
+                if (selectMode) {
+                    // Selection mode (entered from a curl
+                    // long-press): any plain gesture on the text
+                    // page leaves the mode and restores the curl
+                    // page. Nothing turns a page here.
+                    exitSelectionMode()
+                    return true
+                }
                 val dx = ev.x - downX
                 val dy = ev.y - downY
                 val dt = System.currentTimeMillis() - downTime
@@ -558,7 +1039,144 @@ class ReaderActivity : BaseActivity() {
 
     private fun toggleMenu() {
         menuVisible = !menuVisible
-        menuBar.visibility = if (menuVisible) View.VISIBLE else View.GONE
+        val v = if (menuVisible) View.VISIBLE else View.GONE
+        menuBar.visibility = v
+        // The top info bar shares the menu's state exactly.
+        if (::topBar.isInitialized) topBar.visibility = v
+    }
+
+    // ------------------------------------------------- selection / 翻译
+
+    /**
+     * True while the curl page (a bitmap — nothing selectable) is
+     * swapped out for the plain text page underneath, so the user
+     * can long-press and drag-select on it. Entered from a curl
+     * long-press, left by any plain tap on the text page.
+     */
+    private var selectMode = false
+
+    private fun hasPageSelection(): Boolean =
+        pageView.selectionStart >= 0 && pageView.selectionEnd > pageView.selectionStart
+
+    private fun clearPageSelection() {
+        val t = pageView.text
+        if (t is Spannable) Selection.removeSelection(t)
+    }
+
+    private fun enterSelectionMode() {
+        if (!loaded || isFinishing || selectMode) return
+        selectMode = true
+        curlView.visibility = View.GONE
+        Toast.makeText(this, R.string.select_hint, Toast.LENGTH_LONG).show()
+    }
+
+    private fun exitSelectionMode() {
+        if (!selectMode) return
+        selectMode = false
+        clearPageSelection()
+        if (store.settings.pageTurnMode == "curl") {
+            curlView.visibility = View.VISIBLE
+        }
+    }
+
+    /**
+     * Adds our 翻译 item to the framework selection toolbar of
+     * [owner] — the page view in page mode, the scroll text in
+     * scroll mode; the selection is read from whichever view the
+     * user actually selected in.
+     */
+    private fun makeSelectionCallback(owner: TextView): ActionMode.Callback =
+        object : ActionMode.Callback {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.add(Menu.NONE, MENU_TRANSLATE_ID, 100, R.string.translate)
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                if (item.itemId != MENU_TRANSLATE_ID) return false
+                val s = owner.selectionStart
+                val e = owner.selectionEnd
+                val text = if (s >= 0 && e > s && e <= owner.text.length) {
+                    owner.text.subSequence(s, e).toString()
+                } else {
+                    ""
+                }
+                mode.finish()
+                if (text.isNotBlank()) showTranslateDialog(text)
+                return true
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {}
+        }
+
+    /**
+     * Translation popup: the original selection, a 翻译中… state,
+     * then the translation — plus a 词典 section (parts of speech,
+     * alternative terms, back-translations) when the selection is a
+     * single word and Google returned dictionary entries. Any
+     * network failure lands on 翻译失败，请检查网络.
+     */
+    private fun showTranslateDialog(selected: String) {
+        val query = selected.trim()
+        if (query.isEmpty()) return
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        fun label(resId: Int): TextView = TextView(this).apply {
+            setText(resId)
+            textSize = 12f
+            setTextColor(0xFF888888.toInt())
+            setPadding(0, dp(10), 0, dp(2))
+        }
+        container.addView(label(R.string.translate_original))
+        container.addView(TextView(this).apply {
+            text = query
+            textSize = 15f
+        })
+        container.addView(label(R.string.translate_result))
+        val resultView = TextView(this).apply {
+            setText(R.string.translating)
+            textSize = 18f
+        }
+        container.addView(resultView)
+        val dictLabel = label(R.string.translate_dict).apply {
+            visibility = View.GONE
+        }
+        val dictView = TextView(this).apply {
+            textSize = 14f
+            visibility = View.GONE
+        }
+        container.addView(dictLabel)
+        container.addView(dictView)
+        val scroll = ScrollView(this).apply { addView(container) }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.translate)
+            .setView(scroll)
+            .setPositiveButton(R.string.ok, null)
+            .show()
+        thread {
+            val outcome = Translator.translate(query)
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                when (outcome) {
+                    is TranslateOutcome.Success -> {
+                        resultView.text = outcome.translation.text
+                        val dict = outcome.translation.dict
+                        if (dict.isNotEmpty() && TranslateLogic.isWordLike(query)) {
+                            dictLabel.visibility = View.VISIBLE
+                            dictView.visibility = View.VISIBLE
+                            dictView.text = TranslateLogic.formatDict(dict)
+                        }
+                    }
+                    TranslateOutcome.Failure -> {
+                        resultView.setText(R.string.translate_fail)
+                    }
+                }
+            }
+        }
     }
 
     /** (chapter, page) a turn in [dir] lands on, or null at the ends. */
@@ -619,6 +1237,8 @@ class ReaderActivity : BaseActivity() {
         }
 
         override fun onCenterTap() = toggleMenu()
+
+        override fun onLongPressSelect() = enterSelectionMode()
     }
 
     /**
@@ -678,7 +1298,7 @@ class ReaderActivity : BaseActivity() {
         store.settings.fontSizeSp = (store.settings.fontSizeSp + delta).coerceIn(12f, 36f)
         store.saveSettings()
         applyReadingStyle()
-        val keep = globalOffset()
+        val keep = currentOffset()
         repaginate()
         gotoGlobalOffset(keep)
         computeTotalPages()
@@ -689,9 +1309,8 @@ class ReaderActivity : BaseActivity() {
         AlertDialog.Builder(this)
             .setTitle(R.string.toc)
             .setItems(titles) { _, which ->
-                chapter = which
-                page = 0
-                showPage()
+                stopTts()
+                displayChapter(which, 0)
             }
             .show()
     }
@@ -725,7 +1344,7 @@ class ReaderActivity : BaseActivity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, dp(14))
             setOnClickListener {
-                val offset = globalOffset()
+                val offset = currentOffset()
                 val pct = if (fullText.isEmpty()) 0.0 else offset * 100.0 / fullText.length
                 val snippet = fullText.substring(offset, minOf(fullText.length, offset + 60))
                     .replace("\n", " ")
@@ -808,18 +1427,58 @@ class ReaderActivity : BaseActivity() {
         val fontGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         val rbKai = RadioButton(this).apply { setText(R.string.font_kai); id = 1 }
         val rbSys = RadioButton(this).apply { setText(R.string.font_system); id = 2 }
-        fontGroup.addView(rbKai); fontGroup.addView(rbSys)
-        fontGroup.check(if (s.useKaiFont) 1 else 2)
+        val rbExt = RadioButton(this).apply { setText(R.string.font_external); id = 3 }
+        fontGroup.addView(rbKai); fontGroup.addView(rbSys); fontGroup.addView(rbExt)
+        fontGroup.check(
+            when (s.fontMode) {
+                FontChoice.SYSTEM -> 2
+                FontChoice.EXTERNAL -> 3
+                else -> 1
+            }
+        )
         fontGroup.setOnCheckedChangeListener { _, id ->
-            s.useKaiFont = id == 1
-            store.saveSettings()
-            applyReadingStyle()
-            val keep = globalOffset()
-            repaginate()
-            gotoGlobalOffset(keep)
-            computeTotalPages()
+            when (id) {
+                1 -> {
+                    s.fontMode = FontChoice.KAI
+                    store.saveSettings()
+                    onFontSettingsChanged()
+                }
+                2 -> {
+                    s.fontMode = FontChoice.SYSTEM
+                    store.saveSettings()
+                    onFontSettingsChanged()
+                }
+                3 -> {
+                    if (Fonts.externalAvailable(this)) {
+                        s.fontMode = FontChoice.EXTERNAL
+                        store.saveSettings()
+                        onFontSettingsChanged()
+                    } else {
+                        // Nothing to render with yet: go pick the
+                        // file; the mode is committed only when a
+                        // font actually lands (installExternalFont).
+                        launchFontPicker()
+                    }
+                }
+            }
         }
         container.addView(fontGroup)
+        container.addView(TextView(this).apply {
+            text = if (s.externalFontName.isNotBlank()) {
+                getString(R.string.font_current, s.externalFontName)
+            } else {
+                getString(R.string.font_none)
+            }
+            textSize = 13f
+            setPadding(0, dp(2), 0, 0)
+        })
+        container.addView(TextView(this).apply {
+            setText(R.string.font_pick_file)
+            textSize = 15f
+            setTextColor(0xFF1E88E5.toInt())
+            setPadding(0, dp(6), 0, dp(8))
+            setOnClickListener { launchFontPicker() }
+        })
 
         container.addView(TextView(this).apply {
             text = getString(R.string.setting_line_spacing) + "  " + s.lineSpacing
@@ -835,7 +1494,7 @@ class ReaderActivity : BaseActivity() {
                         s.lineSpacing = 1.0f + v / 10f
                         store.saveSettings()
                         applyReadingStyle()
-                        val keep = globalOffset()
+                        val keep = currentOffset()
                         repaginate()
                         gotoGlobalOffset(keep)
                         computeTotalPages()
@@ -862,7 +1521,7 @@ class ReaderActivity : BaseActivity() {
                         store.saveSettings()
                         applyReadingStyle()
                         pageView.post {
-                            val keep = globalOffset()
+                            val keep = currentOffset()
                             repaginate()
                             gotoGlobalOffset(keep)
                             computeTotalPages()
@@ -901,7 +1560,7 @@ class ReaderActivity : BaseActivity() {
             s.theme = key
             store.saveSettings()
             applyReadingStyle()
-            showPage()
+            redisplayAtCurrent()
         }
         container.addView(themeGroup)
 
@@ -915,6 +1574,7 @@ class ReaderActivity : BaseActivity() {
             "curl" to R.string.turn_curl,
             "slide" to R.string.turn_slide,
             "none" to R.string.turn_none,
+            ReadingLayout.MODE_SCROLL to R.string.turn_scroll,
         )
         turnModes.forEachIndexed { i, (key, label) ->
             turnGroup.addView(RadioButton(this).apply {
@@ -930,7 +1590,7 @@ class ReaderActivity : BaseActivity() {
                 ?: return@setOnCheckedChangeListener
             s.pageTurnMode = key
             store.saveSettings()
-            updatePageTurnUi()
+            onPageTurnModeChanged()
         }
         container.addView(turnGroup)
 
@@ -953,8 +1613,149 @@ class ReaderActivity : BaseActivity() {
             setOnClickListener { showVoicePicker() }
         })
 
-        AlertDialog.Builder(this).setTitle(R.string.settings).setView(container)
-            .setPositiveButton(R.string.ok, null).show()
+        settingsDialog = AlertDialog.Builder(this).setTitle(R.string.settings).setView(container)
+            .setPositiveButton(R.string.ok, null)
+            .setOnDismissListener { settingsDialog = null }
+            .show()
+    }
+
+    // ------------------------------------------------------- external font
+
+    /** Re-render after any font change, keeping the reading place. */
+    private fun onFontSettingsChanged() {
+        applyReadingStyle()
+        val keep = currentOffset()
+        repaginate()
+        gotoGlobalOffset(keep)
+        computeTotalPages()
+    }
+
+    /**
+     * Open the SAF picker for a font file (.ttf/.otf). The settings
+     * dialog is dismissed first — the picker's result is applied
+     * (and toasted) on its own, so no dialog state has to survive
+     * the round trip.
+     */
+    private fun launchFontPicker() {
+        settingsDialog?.dismiss()
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "font/ttf", "font/otf",
+                    "application/x-font-ttf", "application/x-font-otf",
+                    "application/octet-stream",
+                )
+            )
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_PICK_FONT)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK_FONT || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        installExternalFont(uri)
+    }
+
+    private enum class FontInstallResult { OK, INVALID, FAILED }
+
+    /**
+     * Copy the picked font into app-private storage (off the UI
+     * thread — a CJK font runs ~15 MB), validate the copied bytes,
+     * and only then commit the mode. The copy goes to a temp file
+     * first and replaces the stored font only after validation, so
+     * a bad pick can never destroy a working one.
+     */
+    private fun installExternalFont(uri: Uri) {
+        val name = queryDisplayName(uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "font"
+        thread {
+            val result = copyFontIntoPrivateStorage(uri)
+            runOnUiThread {
+                when (result) {
+                    FontInstallResult.OK -> {
+                        val s = store.settings
+                        s.fontMode = FontChoice.EXTERNAL
+                        s.externalFontName = name
+                        store.saveSettings()
+                        Fonts.invalidateExternal()
+                        onFontSettingsChanged()
+                        Toast.makeText(
+                            this, getString(R.string.font_applied, name),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    FontInstallResult.INVALID -> {
+                        // Spec fallback: toast + revert to Kai. If a
+                        // usable copy from an earlier pick survives,
+                        // the stored mode already renders correctly
+                        // through FontChoice.resolve, so only a
+                        // modeless state needs the explicit revert.
+                        if (!Fonts.externalAvailable(this)) {
+                            store.settings.fontMode = FontChoice.KAI
+                            store.saveSettings()
+                            onFontSettingsChanged()
+                        }
+                        Toast.makeText(this, R.string.font_invalid, Toast.LENGTH_LONG).show()
+                    }
+                    FontInstallResult.FAILED ->
+                        Toast.makeText(this, R.string.font_copy_failed, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun copyFontIntoPrivateStorage(uri: Uri): FontInstallResult {
+        val dest = Fonts.externalFile(this)
+        val tmp = java.io.File(dest.parentFile, "external_font.tmp")
+        return try {
+            val input = contentResolver.openInputStream(uri)
+                ?: return FontInstallResult.FAILED
+            input.use { ins -> tmp.outputStream().use { out -> ins.copyTo(out) } }
+            val head = ByteArray(4)
+            var read = 0
+            tmp.inputStream().use { ins ->
+                while (read < 4) {
+                    val n = ins.read(head, read, 4 - read)
+                    if (n < 0) break
+                    read += n
+                }
+            }
+            if (read < 4 || !FontChoice.isFontData(head)) {
+                tmp.delete()
+                return FontInstallResult.INVALID
+            }
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            FontInstallResult.OK
+        } catch (t: Throwable) {
+            tmp.delete()
+            FontInstallResult.FAILED
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(
+            uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null, null, null
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) c.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    } catch (t: Throwable) {
+        null
     }
 
     /** Settings-line label for the persisted TTS voice choice. */
@@ -1017,6 +1818,10 @@ class ReaderActivity : BaseActivity() {
                 if (!ttsPlaying || isFinishing) return
                 runOnUiThread {
                     if (!ttsPlaying) return@runOnUiThread
+                    if (scrollMode) {
+                        advanceScrollTts()
+                        return@runOnUiThread
+                    }
                     val starts = pageStarts(chapter)
                     when {
                         page + 1 < starts.size -> {
@@ -1148,6 +1953,12 @@ class ReaderActivity : BaseActivity() {
     }
 
     private fun speakCurrentPage() {
+        if (scrollMode) {
+            // Scroll reading has no "page": speak from the first
+            // visible line, in page-sized chunks (see below).
+            speakScrollFrom(firstVisibleLocalOffset())
+            return
+        }
         val engine = tts ?: return
         val text = pageView.text?.toString()?.trim().orEmpty()
         if (text.isBlank()) return
@@ -1156,6 +1967,60 @@ class ReaderActivity : BaseActivity() {
         val params = Bundle()
         params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "page")
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "page")
+    }
+
+    /**
+     * Speak the chapter chunk starting at chapter-local [start]
+     * (scroll mode). Chunks end at paragraph/sentence boundaries
+     * via ScrollMath.chunkEnd; blank chunks (page-break filler)
+     * are skipped silently.
+     */
+    private fun speakScrollFrom(start: Int) {
+        val engine = tts ?: return
+        if (!loaded || chapters.isEmpty()) return
+        val text = chapterText()
+        var s = start.coerceIn(0, text.length)
+        while (true) {
+            if (s >= text.length) {
+                // Ran off the chapter end without speaking.
+                val next = ScrollMath.chapterAt(ScrollMath.Edge.BOTTOM, chapter, chapters.size)
+                if (next == null) {
+                    stopTts()
+                    return
+                }
+                showScrollChapter(next, 0, toBottom = false)
+                speakScrollFrom(0)
+                return
+            }
+            val end = ScrollMath.chunkEnd(text, s, TTS_CHUNK_CHARS)
+            val chunk = text.substring(s, end).trim()
+            if (chunk.isNotEmpty()) {
+                ttsChunkStart = s
+                ttsChunkEnd = end
+                ttsPlaying = true
+                ttsBtn.setText(R.string.tts_stop)
+                val params = Bundle()
+                params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "page")
+                engine.speak(chunk, TextToSpeech.QUEUE_FLUSH, params, "page")
+                return
+            }
+            s = end
+        }
+    }
+
+    /** One scroll-mode chunk finished: scroll to the next and speak it. */
+    private fun advanceScrollTts() {
+        when {
+            ttsChunkEnd < chapterLength() -> {
+                scrollToLocalOffset(ttsChunkEnd)
+                speakScrollFrom(ttsChunkEnd)
+            }
+            chapter + 1 < chapters.size -> {
+                showScrollChapter(chapter + 1, 0, toBottom = false)
+                speakScrollFrom(0)
+            }
+            else -> stopTts()
+        }
     }
 
     private fun stopTts() {
@@ -1176,5 +2041,53 @@ class ReaderActivity : BaseActivity() {
         tts?.shutdown()
         tts = null
         super.onDestroy()
+    }
+}
+
+/**
+ * ScrollView for scroll reading (Feature 5): reports scroll
+ * changes and — the chapter-flow gesture — a touch drag that
+ * pushes past the top/bottom edge. Each edge fires once per
+ * approach: it re-arms only after the scroll position leaves the
+ * edge, so resting at a chapter's end never machine-guns chapter
+ * changes, and one deliberate extra push flows into the next (or
+ * previous) chapter.
+ */
+class FlowScrollView(context: Context) : ScrollView(context) {
+
+    var onScrolled: (() -> Unit)? = null
+    var onOverscrollTop: (() -> Unit)? = null
+    var onOverscrollBottom: (() -> Unit)? = null
+
+    private var topArmed = true
+    private var bottomArmed = true
+
+    override fun overScrollBy(
+        deltaX: Int, deltaY: Int, scrollX: Int, scrollY: Int,
+        scrollRangeX: Int, scrollRangeY: Int,
+        maxOverScrollX: Int, maxOverScrollY: Int, isTouchEvent: Boolean,
+    ): Boolean {
+        if (isTouchEvent) {
+            if (deltaY < 0 && scrollY <= 0 && topArmed) {
+                topArmed = false
+                onOverscrollTop?.invoke()
+            } else if (deltaY > 0 && scrollY >= scrollRangeY && bottomArmed) {
+                bottomArmed = false
+                onOverscrollBottom?.invoke()
+            }
+        }
+        return super.overScrollBy(
+            deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY,
+            maxOverScrollX, maxOverScrollY, isTouchEvent
+        )
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        val child = getChildAt(0)
+        val range = if (child == null) 0 else (child.height - height).coerceAtLeast(0)
+        if (t > 0) topArmed = true
+        if (t < range) bottomArmed = true
+        onScrolled?.invoke()
     }
 }

@@ -32,9 +32,12 @@ import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import com.dannycom888.myreading.R
+import com.dannycom888.myreading.data.CoverLibraryPass
 import com.dannycom888.myreading.data.Covers
 import com.dannycom888.myreading.data.LibraryScanner
 import com.dannycom888.myreading.data.Store
+import com.dannycom888.myreading.data.TemplateCovers
+import com.dannycom888.myreading.model.AutoOpen
 import com.dannycom888.myreading.model.BookEntry
 import com.dannycom888.myreading.model.BookFormat
 import com.dannycom888.myreading.model.ShelfGrouping
@@ -90,6 +93,22 @@ class MainActivity : BaseActivity() {
         } else {
             refreshShelf()
             rescan()
+            // v1.0.8: on a FRESH launch (not a recreate / rotation —
+            // those carry savedInstanceState), reopen the last-read
+            // book at its saved position instead of leaving the user
+            // on the shelf. The reader is started over this same
+            // shelf instance, so 退出/back returns here as before.
+            // The decision runs against the cached index; if the
+            // book has since been deleted or removed, AutoOpen
+            // returns null and the shelf is the landing.
+            if (savedInstanceState == null) {
+                try {
+                    AutoOpen.target(store.settings.lastReadUri, store.books)
+                        ?.let { openBook(it) }
+                } catch (t: Throwable) {
+                    // Auto-open is a convenience; the shelf stands.
+                }
+            }
         }
     }
 
@@ -312,6 +331,43 @@ class MainActivity : BaseActivity() {
                     }
                     refreshShelf()
                 }
+                // v1.0.8: every completed scan (cold start, upgrade,
+                // root pick, manual rescan) offers the full-library
+                // cover pass its fresh book list. The pass itself
+                // decides what is still owed a fingerprint — on an
+                // already-complete registry this is a pure set
+                // comparison with zero file IO. Kicked even when the
+                // scan changed nothing: an interrupted pass from a
+                // previous session resumes here.
+                CoverLibraryPass.maybeStart(this@MainActivity, scanned) {
+                    onCoverPassProgress()
+                }
+            }
+        }
+    }
+
+    /**
+     * The cover pass finished another folder's worth of books
+     * (v1.0.8): groups may have formed around books whose real cover
+     * is already sitting in the memory cache on screen. Evict those
+     * entries and rebind so the books flip to their title+author
+     * placeholders live — no restart, no folder round-trip.
+     */
+    private fun onCoverPassProgress() {
+        runOnUiThread {
+            try {
+                var evicted = false
+                for (b in store.books) {
+                    if (coverMemCache.get(b.uriString)?.isReal == true &&
+                        TemplateCovers.isTemplateIfLoaded(TemplateCovers.identityOf(b))
+                    ) {
+                        coverMemCache.remove(b.uriString)
+                        evicted = true
+                    }
+                }
+                if (evicted) refreshShelf()
+            } catch (t: Throwable) {
+                // A failed refresh must not kill the pass callback.
             }
         }
     }
@@ -498,9 +554,21 @@ class MainActivity : BaseActivity() {
         val key = book.uriString
         val cached = coverMemCache.get(key)
         if (cached?.bitmap != null) {
-            image.tag = null
-            image.setImageBitmap(cached.bitmap)
-            return
+            // v1.0.8: never serve a cached REAL cover for a book now
+            // known to carry a shared template cover — the group may
+            // have formed (via browsing or the library pass) after
+            // this bitmap was cached. The check is in-memory only;
+            // before the registry loads it degrades to v1.0.7
+            // behaviour, and Covers.loadCover re-checks with the
+            // loaded registry on the pool thread anyway.
+            val staleTemplate = cached.isReal &&
+                TemplateCovers.isTemplateIfLoaded(TemplateCovers.identityOf(book))
+            if (!staleTemplate) {
+                image.tag = null
+                image.setImageBitmap(cached.bitmap)
+                return
+            }
+            coverMemCache.remove(key)
         }
         image.tag = key
         image.setImageBitmap(placeholder)

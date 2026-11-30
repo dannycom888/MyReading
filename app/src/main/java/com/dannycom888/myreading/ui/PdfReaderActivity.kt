@@ -88,6 +88,13 @@ class PdfReaderActivity : BaseActivity() {
                     return@runOnUiThread
                 }
                 page = PdfNav.clampPage(store.progress[bookUri]?.pdfPage ?: 0, pageCount)
+                // v1.0.8 auto-open marker (successful open only,
+                // same rule as the text reader).
+                try {
+                    store.markLastRead(bookUri)
+                } catch (t: Throwable) {
+                    // Best-effort; the book is already open.
+                }
                 image.post { renderPage() }
             }
         }
@@ -107,6 +114,37 @@ class PdfReaderActivity : BaseActivity() {
             scaleType = ImageView.ScaleType.MATRIX
             setOnTouchListener { _, ev -> onImageTouch(ev) }
         }
+        // Top info bar (Feature 6, v1.0.8): this reader's chrome
+        // is always-on — there is no menu toggle to share — so
+        // the Moon+-style bar the user asked for is a permanent
+        // slim row at the top: back to the shelf (finish(), same
+        // as the bottom row's 退出) plus the book's title, one
+        // line, ellipsised. Styled like the bottom button row.
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xEE333333.toInt())
+        }
+        topBar.addView(TextView(this).apply {
+            setText(R.string.back_to_shelf)
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnClickListener { finish() }
+        })
+        topBar.addView(TextView(this).apply {
+            text = store.books.firstOrNull { it.uriString == bookUri }?.title
+                ?: getString(R.string.app_name)
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        })
+        root.addView(topBar)
         root.addView(image)
         statusView = TextView(this).apply {
             setTextColor(Color.WHITE)
