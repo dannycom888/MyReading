@@ -53,6 +53,18 @@ object TranslateLogic {
         }
 
     /**
+     * TTS language for pronouncing [text] aloud (v1.0.9): each side
+     * of the translation popup is spoken in its OWN language — the
+     * 原文 in the source language, the 译文 in the target language.
+     * Decided per text with the same LangDetect rule as
+     * [directionFor], so the two always agree: for a Chinese
+     * selection the original speaks zh-CN and its English
+     * translation speaks en, and vice versa.
+     */
+    fun speechLangFor(text: String): String =
+        if (LangDetect.isChineseDominant(text)) SOURCE_ZH else SOURCE_EN
+
+    /**
      * Whether [text] counts as a word (vs. a passage): dictionary
      * entries are only shown for word-like selections. A passage is
      * anything multi-line, a long CJK run, or several Latin words.

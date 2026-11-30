@@ -134,6 +134,9 @@ class ReaderActivity : BaseActivity() {
         /** Utterance id for voice-picker previews (never a book page). */
         const val PREVIEW_ID = "voice-preview"
 
+        /** Utterance id for translation-popup pronunciation (never a book page). */
+        const val SPEAK_ID = "translate-speak"
+
         /** Menu id of our 翻译 item in the selection toolbar. */
         const val MENU_TRANSLATE_ID = 1001
 
@@ -1116,7 +1119,9 @@ class ReaderActivity : BaseActivity() {
      * then the translation — plus a 词典 section (parts of speech,
      * alternative terms, back-translations) when the selection is a
      * single word and Google returned dictionary entries. Any
-     * network failure lands on 翻译失败，请检查网络.
+     * network failure lands on 翻译失败，请检查网络. Since v1.0.9
+     * each side has a 🔊 发音 button that pronounces it in its own
+     * language (see [speakAloud]).
      */
     private fun showTranslateDialog(selected: String) {
         val query = selected.trim()
@@ -1131,12 +1136,46 @@ class ReaderActivity : BaseActivity() {
             setTextColor(0xFF888888.toInt())
             setPadding(0, dp(10), 0, dp(2))
         }
-        container.addView(label(R.string.translate_original))
+        // v1.0.9: a 🔊 发音 button at the right end of each section
+        // header — the original speaks at once; the translation's
+        // button stays disabled until a translation actually lands.
+        fun speakButton(onClick: () -> Unit): TextView = TextView(this).apply {
+            text = "🔊 " + getString(R.string.speak)
+            textSize = 13f
+            setTextColor(0xFF1E88E5.toInt())
+            setPadding(dp(10), dp(2), 0, dp(2))
+            setOnClickListener { onClick() }
+        }
+        fun headerRow(resId: Int, button: TextView): LinearLayout =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(10), 0, dp(2))
+                addView(TextView(this@ReaderActivity).apply {
+                    setText(resId)
+                    textSize = 12f
+                    setTextColor(0xFF888888.toInt())
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                })
+                addView(button)
+            }
+        var translatedText: String? = null
+        val resultSpeak = speakButton {
+            translatedText?.let { speakAloud(it) }
+        }.apply {
+            isEnabled = false
+            alpha = 0.35f
+        }
+        container.addView(
+            headerRow(R.string.translate_original, speakButton { speakAloud(query) })
+        )
         container.addView(TextView(this).apply {
             text = query
             textSize = 15f
         })
-        container.addView(label(R.string.translate_result))
+        container.addView(headerRow(R.string.translate_result, resultSpeak))
         val resultView = TextView(this).apply {
             setText(R.string.translating)
             textSize = 18f
@@ -1164,6 +1203,9 @@ class ReaderActivity : BaseActivity() {
                 when (outcome) {
                     is TranslateOutcome.Success -> {
                         resultView.text = outcome.translation.text
+                        translatedText = outcome.translation.text
+                        resultSpeak.isEnabled = true
+                        resultSpeak.alpha = 1f
                         val dict = outcome.translation.dict
                         if (dict.isNotEmpty() && TranslateLogic.isWordLike(query)) {
                             dictLabel.visibility = View.VISIBLE
@@ -1803,7 +1845,15 @@ class ReaderActivity : BaseActivity() {
         }
     }
 
-    private fun setupTts() {
+    /**
+     * (Re)assert the BOOK's TTS language and the user's saved
+     * voice. Called at engine setup and again at the start of
+     * every book utterance: translation pronunciation (v1.0.9)
+     * switches the engine to the selection's language, and book
+     * reading must never inherit that — it re-asserts its own
+     * settings instead of relying on callbacks to restore them.
+     */
+    private fun applyBookTtsSettings() {
         val sample = fullText.take(2000)
         val locale = if (LangDetect.isChineseDominant(sample)) Locale.CHINESE else Locale.ENGLISH
         val result = tts?.setLanguage(locale)
@@ -1811,10 +1861,14 @@ class ReaderActivity : BaseActivity() {
             tts?.setLanguage(Locale.getDefault())
         }
         applySelectedVoice()
+    }
+
+    private fun setupTts() {
+        applyBookTtsSettings()
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
-                if (utteranceId == PREVIEW_ID) return // picker preview: never advances pages
+                if (utteranceId == PREVIEW_ID || utteranceId == SPEAK_ID) return // previews/pronunciation: never advance pages
                 if (!ttsPlaying || isFinishing) return
                 runOnUiThread {
                     if (!ttsPlaying) return@runOnUiThread
@@ -1837,7 +1891,7 @@ class ReaderActivity : BaseActivity() {
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                if (utteranceId == PREVIEW_ID) return
+                if (utteranceId == PREVIEW_ID || utteranceId == SPEAK_ID) return
                 runOnUiThread { stopTts() }
             }
         })
@@ -1952,6 +2006,65 @@ class ReaderActivity : BaseActivity() {
         }
     }
 
+    /**
+     * Pronounce [text] from the translation popup (v1.0.9), in the
+     * text's OWN language ([TranslateLogic.speechLangFor]): the
+     * 原文 in the source language, the 译文 in the target one.
+     *
+     * Book-TTS safety is by construction, not by restore: if book
+     * reading is playing it is stopped first (the voice picker's
+     * previews do the same); the utterance carries [SPEAK_ID],
+     * which the progress listener ignores, so it never advances a
+     * page and never touches ttsPlaying; and the next book
+     * utterance re-asserts the book's language/voice via
+     * [applyBookTtsSettings], so the language switched here cannot
+     * leak into book reading.
+     *
+     * No usable voice for the language ⇒ the speak_no_voice hint
+     * (the same install-voice-data guidance as the voice picker),
+     * never silence.
+     */
+    private fun speakAloud(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        if (ttsPlaying) stopTts()
+        ensureTtsReady {
+            val engine = tts ?: return@ensureTtsReady
+            try {
+                val lang = TranslateLogic.speechLangFor(t)
+                val locale = if (lang == TranslateLogic.SOURCE_ZH) {
+                    Locale.SIMPLIFIED_CHINESE
+                } else {
+                    Locale.US
+                }
+                val result = engine.setLanguage(locale)
+                if (result == TextToSpeech.LANG_MISSING_DATA ||
+                    result == TextToSpeech.LANG_NOT_SUPPORTED
+                ) {
+                    Toast.makeText(this, R.string.speak_no_voice, Toast.LENGTH_LONG).show()
+                    return@ensureTtsReady
+                }
+                // A voice of the text's own language: the user's
+                // saved voice when it is one (the picker only saves
+                // Chinese voices), else the first matching voice the
+                // engine offers; if it offers none, its own default
+                // for the language (just set) applies.
+                val langCode = locale.language
+                val saved = store.settings.ttsVoiceName
+                val all = engine.voices ?: emptySet()
+                val voice = all.firstOrNull {
+                    it.name == saved && it.locale?.language == langCode
+                } ?: all.firstOrNull { it.locale?.language == langCode }
+                if (voice != null) engine.setVoice(voice)
+                val params = Bundle()
+                params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, SPEAK_ID)
+                engine.speak(t, TextToSpeech.QUEUE_FLUSH, params, SPEAK_ID)
+            } catch (e: Throwable) {
+                Toast.makeText(this, R.string.speak_no_voice, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun speakCurrentPage() {
         if (scrollMode) {
             // Scroll reading has no "page": speak from the first
@@ -1960,6 +2073,7 @@ class ReaderActivity : BaseActivity() {
             return
         }
         val engine = tts ?: return
+        applyBookTtsSettings()
         val text = pageView.text?.toString()?.trim().orEmpty()
         if (text.isBlank()) return
         ttsPlaying = true
@@ -1978,6 +2092,7 @@ class ReaderActivity : BaseActivity() {
     private fun speakScrollFrom(start: Int) {
         val engine = tts ?: return
         if (!loaded || chapters.isEmpty()) return
+        applyBookTtsSettings()
         val text = chapterText()
         var s = start.coerceIn(0, text.length)
         while (true) {

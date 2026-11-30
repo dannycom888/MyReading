@@ -79,6 +79,8 @@
     <string name="translate_original">Original</string>
     <string name="translate_result">Translation</string>
     <string name="translate_dict">Dictionary</string>
+    <string name="speak">Pronounce</string>
+    <string name="speak_no_voice">No voice available for this language. Install its voice data in system Settings → Text-to-speech → Install voice data, then try again.</string>
     <string name="select_hint">Long-press to select text; drag the handles to select a passage. Tap the page to exit selection.</string>
     <string name="load_fail">Could not open this book</string>
     <string name="loading_book">Opening…</string>

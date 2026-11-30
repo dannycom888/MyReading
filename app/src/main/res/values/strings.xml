@@ -79,6 +79,8 @@
     <string name="translate_original">原文</string>
     <string name="translate_result">译文</string>
     <string name="translate_dict">词典</string>
+    <string name="speak">发音</string>
+    <string name="speak_no_voice">该语言没有可用的语音。请先到系统「设置 → 文字转语音 → 安装语音数据」里下载这个语言的语音，再回来发音。</string>
     <string name="select_hint">长按选择文字，拖动两端手柄可选择段落；轻点页面退出选择</string>
     <string name="load_fail">这本书打开失败</string>
     <string name="loading_book">正在打开…</string>

@@ -38,6 +38,32 @@ class TranslateTest {
         assertEquals("en" to "zh-CN", TranslateLogic.directionFor("He walked into the quiet room."))
     }
 
+    // ------------------------------------------------- pronunciation (v1.0.9)
+
+    @Test
+    fun speechLangFollowsEachTextsOwnLanguage() {
+        assertEquals("zh-CN", TranslateLogic.speechLangFor("世界"))
+        assertEquals("zh-CN", TranslateLogic.speechLangFor("他慢慢地走进了房间"))
+        assertEquals("en", TranslateLogic.speechLangFor("hello"))
+        assertEquals("en", TranslateLogic.speechLangFor("He walked into the quiet room."))
+    }
+
+    @Test
+    fun speechLangAgreesWithTranslationDirection() {
+        // For any selection: the original is pronounced in the
+        // direction's source language, and a translation produced
+        // in the target language is pronounced in that language.
+        val zhSelection = "他慢慢地走进了房间"
+        val (srcZh, tgtZh) = TranslateLogic.directionFor(zhSelection)
+        assertEquals(srcZh, TranslateLogic.speechLangFor(zhSelection))
+        assertEquals(tgtZh, TranslateLogic.speechLangFor("He slowly walked into the room."))
+
+        val enSelection = "He walked into the quiet room."
+        val (srcEn, tgtEn) = TranslateLogic.directionFor(enSelection)
+        assertEquals(srcEn, TranslateLogic.speechLangFor(enSelection))
+        assertEquals(tgtEn, TranslateLogic.speechLangFor("他走进了安静的房间"))
+    }
+
     // ------------------------------------------------------------ word gate
 
     @Test

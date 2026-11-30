@@ -18,6 +18,8 @@ import android.util.LruCache
 import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AbsListView
@@ -40,6 +42,7 @@ import com.dannycom888.myreading.data.TemplateCovers
 import com.dannycom888.myreading.model.AutoOpen
 import com.dannycom888.myreading.model.BookEntry
 import com.dannycom888.myreading.model.BookFormat
+import com.dannycom888.myreading.model.ShelfGesture
 import com.dannycom888.myreading.model.ShelfGrouping
 import java.util.concurrent.Executors
 import kotlin.random.Random
@@ -520,21 +523,114 @@ class MainActivity : BaseActivity() {
         AlertDialog.Builder(this).setView(layout).setPositiveButton(R.string.ok, null).show()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
+    /**
+     * One shelf Back step, shared by the system Back button and the
+     * right-swipe gesture (v1.0.9): clear an active search, else go
+     * up one folder. Returns true when a step was taken; at the
+     * root there is nowhere to go and it returns false.
+     */
+    private fun shelfBack(): Boolean {
         if (searchQuery.isNotEmpty()) {
             searchBar.text = null
             searchQuery = ""
             refreshShelf()
-            return
+            return true
         }
         if (currentFolder.isNotEmpty()) {
             currentFolder = ShelfGrouping.parentOf(currentFolder)
             refreshShelf()
-            return
+            return true
         }
+        return false
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (shelfBack()) return
         @Suppress("DEPRECATION")
         super.onBackPressed()
+    }
+
+    // ------------------------------------------------ right swipe = back
+
+    private var swipeTracker: VelocityTracker? = null
+    private var swipeDownRawX = 0f
+    private var swipeDownRawY = 0f
+    private var swipeCandidate = false
+
+    /** True when the event's raw position lands on a visible shelf view. */
+    private fun isOnShelf(ev: MotionEvent): Boolean {
+        fun within(v: View): Boolean {
+            if (v.visibility != View.VISIBLE) return false
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            return ev.rawX >= loc[0] && ev.rawX < loc[0] + v.width &&
+                ev.rawY >= loc[1] && ev.rawY < loc[1] + v.height
+        }
+        return (::grid.isInitialized && within(grid)) ||
+            (::shelfList.isInitialized && within(shelfList))
+    }
+
+    /**
+     * Swipe-back (v1.0.9, "书架向左拨回到文件夹" — the user's
+     * clarification: the finger travels LEFT → RIGHT, like pulling
+     * the previous screen back in from the left): observe the
+     * touch stream without consuming it — taps, long-presses and
+     * vertical scrolling pass through untouched. Only a completed
+     * gesture that [ShelfGesture] recognises AND that actually
+     * navigates ([shelfBack] took a step) swallows its ACTION_UP:
+     * the cell under the finger gets an ACTION_CANCEL instead, so
+     * it can't also fire its click against the view we just left.
+     * At the root nothing is swallowed and nothing happens.
+     * Gestures starting outside the shelf views (top bar, search
+     * field) are never candidates. A leftward swipe does nothing.
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeCandidate = isOnShelf(ev)
+                swipeTracker?.recycle()
+                swipeTracker = null
+                if (swipeCandidate) {
+                    swipeDownRawX = ev.rawX
+                    swipeDownRawY = ev.rawY
+                    swipeTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> if (swipeCandidate) swipeTracker?.addMovement(ev)
+            MotionEvent.ACTION_POINTER_DOWN -> swipeCandidate = false
+            MotionEvent.ACTION_CANCEL -> {
+                swipeCandidate = false
+                swipeTracker?.recycle()
+                swipeTracker = null
+            }
+            MotionEvent.ACTION_UP -> {
+                if (swipeCandidate) {
+                    swipeCandidate = false
+                    val tracker = swipeTracker
+                    swipeTracker = null
+                    tracker?.addMovement(ev)
+                    tracker?.computeCurrentVelocity(1000)
+                    val vx = tracker?.xVelocity ?: 0f
+                    val vy = tracker?.yVelocity ?: 0f
+                    tracker?.recycle()
+                    val isSwipe = ShelfGesture.isRightSwipe(
+                        ev.rawX - swipeDownRawX,
+                        ev.rawY - swipeDownRawY,
+                        vx, vy,
+                        resources.displayMetrics.density,
+                    )
+                    if (isSwipe && shelfBack()) {
+                        val cancel = MotionEvent.obtain(ev)
+                        cancel.action = MotionEvent.ACTION_CANCEL
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     /** Generated placeholder cover, or null if even that fails. */
