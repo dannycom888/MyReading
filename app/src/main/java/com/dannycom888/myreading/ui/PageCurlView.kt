@@ -10,9 +10,13 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Shader
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.animation.TimeInterpolator
 import android.view.animation.PathInterpolator
+import com.dannycom888.myreading.model.CurlEasing
 import com.dannycom888.myreading.model.CurlGeometry
+import com.dannycom888.myreading.model.CurlGesture
 import com.dannycom888.myreading.model.CurlPoint
 import kotlin.math.PI
 import kotlin.math.ceil
@@ -40,7 +44,13 @@ import kotlin.math.hypot
  * drag right = previous page, tap left/right thirds = animated turn
  * (anchored at the bottom corner), tap centre = host menu.
  * Releasing a drag with the finger past the middle completes the
- * turn; before that the sheet settles back to its anchor.
+ * turn; before that the sheet settles back to its anchor. A quick
+ * FLICK (v1.0.7) overrides the distance rule in both directions:
+ * a short flick in the turn direction completes the turn even
+ * from a few centimetres of travel ("只要手指拨一下，它就翻过去了"),
+ * and a flick back cancels it — see [CurlGesture] for the pure
+ * decisions and [CurlEasing] for the lift-then-fall completion
+ * profile (the page accelerates as it falls, no crawling tail).
  */
 class PageCurlView(context: Context) : View(context) {
 
@@ -72,10 +82,18 @@ class PageCurlView(context: Context) : View(context) {
     private var touchPt = CurlPoint(0f, 0f)
     private var downX = 0f
     private var downY = 0f
+    private var downTime = 0L
     private var animator: ValueAnimator? = null
+    private var velocityTracker: VelocityTracker? = null
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
     private fun touchSlop(): Float = dp(10f)
+
+    /** Flick velocity threshold: ~275 dp/s — a light flick commits. */
+    private fun flingVelocityPx(): Float = dp(275f)
+
+    /** Minimum travel for an up-without-drag gesture to count as a flick. */
+    private fun minFlickTravelPx(): Float = dp(24f)
 
     // ------------------------------------------------------------ gesture
 
@@ -85,10 +103,15 @@ class PageCurlView(context: Context) : View(context) {
                 if (state == State.ANIMATING) finishAnimationNow()
                 downX = event.x
                 downY = event.y
+                downTime = event.downTime
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain()
+                velocityTracker?.addMovement(event)
                 state = State.PENDING
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                velocityTracker?.addMovement(event)
                 when (state) {
                     State.PENDING -> {
                         if (hypot(event.x - downX, event.y - downY) > touchSlop()) {
@@ -103,32 +126,68 @@ class PageCurlView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                velocityTracker?.addMovement(event)
+                velocityTracker?.computeCurrentVelocity(1000)
+                val (vx, vy) = effectiveVelocity(event)
                 when (state) {
                     State.PENDING -> {
-                        val third = width / 3f
-                        when {
-                            downX < third -> tapTurn(-1)
-                            downX > width - third -> tapTurn(1)
-                            else -> host?.onCenterTap()
+                        // A flick that lifted before it ever became a
+                        // drag still turns the page; anything else is
+                        // a tap in one of the classic zones.
+                        val flick = CurlGesture.flickDirection(
+                            event.x - downX, event.y - downY, vx, vy,
+                            minFlickTravelPx(), flingVelocityPx(),
+                        )
+                        if (flick != 0) {
+                            flickTurn(flick, event.x, event.y)
+                        } else {
+                            val third = width / 3f
+                            when {
+                                downX < third -> tapTurn(-1)
+                                downX > width - third -> tapTurn(1)
+                                else -> host?.onCenterTap()
+                            }
                         }
-                        state = State.IDLE
+                        if (state == State.PENDING) state = State.IDLE
                     }
                     State.DRAGGING -> {
-                        val complete = if (dir > 0) event.x < width / 2f else event.x > width / 2f
-                        if (complete) {
-                            val dest = farTarget()
-                            animateTouch(dest, commit = true, durationMs = settleDuration(dest, 380, 600))
-                        } else {
-                            animateTouch(anchor, commit = false, durationMs = settleDuration(anchor, 300, 460))
+                        when (
+                            CurlGesture.dragRelease(
+                                dir, event.x, width.toFloat(), vx, vy, flingVelocityPx()
+                            )
+                        ) {
+                            CurlGesture.Release.COMPLETE -> {
+                                val dest = farTarget()
+                                animateTouch(
+                                    dest, commit = true,
+                                    durationMs = completionDuration(),
+                                    interpolator = fallInterpolator,
+                                )
+                            }
+                            CurlGesture.Release.SPRING_BACK -> {
+                                animateTouch(
+                                    anchor, commit = false,
+                                    durationMs = settleDuration(anchor, 300, 460),
+                                    interpolator = easeOutSoft,
+                                )
+                            }
                         }
                     }
                     else -> state = State.IDLE
                 }
+                velocityTracker?.recycle()
+                velocityTracker = null
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                velocityTracker?.recycle()
+                velocityTracker = null
                 if (state == State.DRAGGING) {
-                    animateTouch(anchor, commit = false, durationMs = settleDuration(anchor, 300, 460))
+                    animateTouch(
+                        anchor, commit = false,
+                        durationMs = settleDuration(anchor, 300, 460),
+                        interpolator = easeOutSoft,
+                    )
                 } else {
                     state = State.IDLE
                 }
@@ -136,6 +195,23 @@ class PageCurlView(context: Context) : View(context) {
             }
         }
         return true
+    }
+
+    /**
+     * Release velocity in px/s from the tracker. A very short flick
+     * can leave the tracker with too few samples (it reports 0);
+     * fall back to the gesture's average velocity so a genuine
+     * quick "拨一下" still registers.
+     */
+    private fun effectiveVelocity(event: MotionEvent): Pair<Float, Float> {
+        var vx = velocityTracker?.xVelocity ?: 0f
+        var vy = velocityTracker?.yVelocity ?: 0f
+        if (vx == 0f && vy == 0f) {
+            val dt = (event.eventTime - downTime).coerceAtLeast(1L)
+            vx = (event.x - downX) / dt * 1000f
+            vy = (event.y - downY) / dt * 1000f
+        }
+        return vx to vy
     }
 
     /**
@@ -153,11 +229,18 @@ class PageCurlView(context: Context) : View(context) {
     }
 
     /**
-     * Ease for every settle animation: a cubic ease-out — quick lift
-     * off the page, then a long gentle landing. No linear segment, so
-     * the sheet never moves like a rigid slider.
+     * Ease for SPRING-BACK only: a cubic ease-out — the sheet
+     * settles back onto its page and decelerates into place.
      */
     private val easeOutSoft = PathInterpolator(0.215f, 0.61f, 0.355f, 1f)
+
+    /**
+     * Ease for COMPLETING turns (drag release, flick, tap): the
+     * lift-then-fall profile of [CurlEasing] — gentle off the stack,
+     * then the page accelerates as it falls past the tipping point.
+     * No crawling ease-out tail ("快翻过去的时候动画太慢").
+     */
+    private val fallInterpolator = TimeInterpolator { CurlEasing.fallEase(it) }
 
     /**
      * Settle duration scaled by the horizontal distance the touch
@@ -169,6 +252,19 @@ class PageCurlView(context: Context) : View(context) {
         val frac = (kotlin.math.abs(to.x - touchPt.x) / maxOf(1f, width.toFloat()))
             .coerceIn(0f, 1f)
         return minMs + ((maxMs - minMs) * frac).toLong()
+    }
+
+    /**
+     * Completion duration: scaled by the distance the touch point
+     * still has to travel, but always snappy — a partial completion
+     * finishes in at most ~320 ms now that the easing accelerates
+     * into the landing instead of crawling.
+     */
+    private fun completionDuration(): Long {
+        val dest = farTarget()
+        val frac = (kotlin.math.abs(dest.x - touchPt.x) / maxOf(1f, width.toFloat()))
+            .coerceIn(0f, 1f)
+        return 140L + (180f * frac).toLong()
     }
 
     /** Where the touch point flies to when a turn completes. */
@@ -191,7 +287,26 @@ class PageCurlView(context: Context) : View(context) {
             anchor.y - dp(6f),
         )
         state = State.ANIMATING
-        animateTouch(farTarget(), commit = true, durationMs = 560)
+        animateTouch(
+            farTarget(), commit = true, durationMs = 520,
+            interpolator = fallInterpolator,
+        )
+    }
+
+    /**
+     * A flick that lifted before becoming a drag: begin the turn
+     * anchored at the grab height, adopt the finger's travel so far
+     * as the peel, and let the completion animation finish it.
+     */
+    private fun flickTurn(d: Int, upX: Float, upY: Float) {
+        if (host?.canTurn(d) != true) return
+        if (!beginTurn(d, downY)) return
+        updateDrag(upX, upY)
+        state = State.ANIMATING
+        animateTouch(
+            farTarget(), commit = true, durationMs = completionDuration(),
+            interpolator = fallInterpolator,
+        )
     }
 
     /**
@@ -220,7 +335,12 @@ class PageCurlView(context: Context) : View(context) {
 
     // ------------------------------------------------------------ animate
 
-    private fun animateTouch(to: CurlPoint, commit: Boolean, durationMs: Long) {
+    private fun animateTouch(
+        to: CurlPoint,
+        commit: Boolean,
+        durationMs: Long,
+        interpolator: TimeInterpolator,
+    ) {
         // Detach before cancelling: cancel() fires the old animator's
         // end callback synchronously, and it must see itself superseded.
         val old = animator
@@ -230,7 +350,7 @@ class PageCurlView(context: Context) : View(context) {
         state = State.ANIMATING
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = durationMs
-        anim.interpolator = easeOutSoft
+        anim.interpolator = interpolator
         anim.addUpdateListener {
             val f = it.animatedValue as Float
             touchPt = CurlPoint(
@@ -283,6 +403,8 @@ class PageCurlView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        velocityTracker?.recycle()
+        velocityTracker = null
         val old = animator
         animator = null
         old?.cancel()

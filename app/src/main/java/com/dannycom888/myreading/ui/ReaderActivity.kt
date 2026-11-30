@@ -58,6 +58,7 @@ class ReaderActivity : BaseActivity() {
     private lateinit var menuBar: LinearLayout
     private lateinit var slider: SeekBar
     private lateinit var ttsBtn: TextView
+    private lateinit var loadingView: View
 
     private var bookUri: String = ""
     private var bookTitle: String = ""
@@ -78,6 +79,13 @@ class ReaderActivity : BaseActivity() {
     private companion object {
         /** Utterance id for voice-picker previews (never a book page). */
         const val PREVIEW_ID = "voice-preview"
+
+        /**
+         * Largest EPUB opened through the non-seekable stream
+         * fallback (whole-file read). Anything bigger must come
+         * through the file descriptor — or fail visibly.
+         */
+        const val MAX_STREAM_EPUB_BYTES = 32L * 1024 * 1024
     }
 
     private data class ThemeColors(val bg: Int, val fg: Int)
@@ -123,6 +131,28 @@ class ReaderActivity : BaseActivity() {
             )
             addView(
                 curlView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            // Loading indicator: visible from the first frame, before
+            // any file IO starts, and hidden only when the first page
+            // renders or the failure message shows. A tap on a book
+            // must NEVER look like a dead tap (v1.0.7: the giant-EPUB
+            // open used to sit on a blank page with zero feedback).
+            loadingView = LinearLayout(this@ReaderActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                addView(android.widget.ProgressBar(this@ReaderActivity))
+                addView(TextView(this@ReaderActivity).apply {
+                    setText(R.string.loading_book)
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(12), 0, 0)
+                })
+            }
+            addView(
+                loadingView,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
                 )
@@ -201,28 +231,28 @@ class ReaderActivity : BaseActivity() {
             var error: String? = null
             try {
                 val uri = Uri.parse(bookUri)
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                if (bytes == null) {
-                    error = getString(R.string.file_missing)
-                } else {
-                    val book = store.books.firstOrNull { it.uriString == bookUri }
-                    if (book?.format == BookFormat.EPUB) {
-                        val epub = EpubParser.parse(bytes)
+                val book = store.books.firstOrNull { it.uriString == bookUri }
+                when (book?.format) {
+                    BookFormat.EPUB -> {
+                        val epub = parseEpubDevice(uri, book)
                         fullText = epub.fullText
                         chapters = epub.chapters
                         if (epub.title.isNotBlank()) bookTitle = epub.title
-                    } else if (book?.format == BookFormat.MOBI) {
-                        val mobi = com.dannycom888.myreading.model.MobiParser.parse(bytes)
+                    }
+                    BookFormat.MOBI -> {
+                        val mobi = com.dannycom888.myreading.model.MobiParser.parse(readWholeFile(uri))
                         fullText = mobi.fullText
                         chapters = ChapterSplitter.split(fullText, bookTitle)
                         if (mobi.title.isNotBlank()) bookTitle = mobi.title
-                    } else if (book?.format == BookFormat.UMD) {
-                        val umd = com.dannycom888.myreading.model.UmdParser.parse(bytes)
+                    }
+                    BookFormat.UMD -> {
+                        val umd = com.dannycom888.myreading.model.UmdParser.parse(readWholeFile(uri))
                         fullText = umd.fullText
                         chapters = umd.chapters
                         if (umd.title.isNotBlank()) bookTitle = umd.title
-                    } else {
-                        fullText = TextCodec.normalize(TextCodec.decode(bytes))
+                    }
+                    else -> {
+                        fullText = TextCodec.normalize(TextCodec.decode(readWholeFile(uri)))
                         chapters = ChapterSplitter.split(fullText, bookTitle)
                     }
                 }
@@ -236,24 +266,104 @@ class ReaderActivity : BaseActivity() {
                 // "load failed" path, never kill the process.
                 error = getString(R.string.load_fail)
             }
-            runOnUiThread {
-                if (error != null) {
-                    Toast.makeText(this, error, Toast.LENGTH_LONG).show()
-                    finish()
-                    return@runOnUiThread
-                }
-                val saved = store.progress[bookUri]
-                chapter = (saved?.chapterIndex ?: 0).coerceIn(0, maxOf(0, chapters.size - 1))
-                loaded = true
-                pageView.post {
+            // EVERY outcome funnels through finishLoad: content, or
+            // the failure toast. There is no path where the loader
+            // thread ends and the screen just stays blank.
+            runOnUiThread { finishLoad(error) }
+        }
+    }
+
+    /** Whole-file read for the formats whose parsers need one (not EPUB). */
+    private fun readWholeFile(uri: Uri): ByteArray =
+        contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalStateException("cannot open input stream")
+
+    /**
+     * Open an EPUB the device way: random access over the SAF file
+     * descriptor, so the parser pulls only the entries it needs
+     * (directory + OPF + spine + cover — a few MB even for a 147 MB
+     * book) and the archive is never materialised in memory. The
+     * pre-v1.0.7 path read the whole stream into a ByteArray first
+     * (~2x the file size live at once), which is what made giant
+     * books hang/die on a blank screen before the lazy parser ran.
+     * Providers without a seekable descriptor fall back to the
+     * whole read, but only for modest files; anything else is a
+     * controlled failure, never a silent hang.
+     */
+    private fun parseEpubDevice(
+        uri: Uri,
+        book: com.dannycom888.myreading.model.BookEntry?,
+    ): com.dannycom888.myreading.model.EpubBook {
+        val pfd = try {
+            contentResolver.openFileDescriptor(uri, "r")
+        } catch (t: Throwable) {
+            null
+        }
+        if (pfd != null) {
+            pfd.use {
+                val channel = java.io.FileInputStream(it.fileDescriptor).channel
+                return EpubParser.parse(
+                    com.dannycom888.myreading.model.ChannelZipSource(channel)
+                )
+            }
+        }
+        val size = book?.size ?: -1L
+        if (size in 1..MAX_STREAM_EPUB_BYTES) {
+            return EpubParser.parse(readWholeFile(uri))
+        }
+        throw IllegalStateException("no random access to this epub")
+    }
+
+    /**
+     * The single funnel for every load outcome, on the UI thread.
+     * Guarded end to end: even a failure INSIDE the completion work
+     * (first render, pagination) degrades to the same visible
+     * 打开失败 message instead of a vanishing act.
+     */
+    private fun finishLoad(error: String?) {
+        try {
+            loadingView.visibility = View.GONE
+            if (error != null) {
+                Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+                finish()
+                return
+            }
+            val saved = store.progress[bookUri]
+            chapter = (saved?.chapterIndex ?: 0).coerceIn(0, maxOf(0, chapters.size - 1))
+            loaded = true
+            pageView.post {
+                try {
                     repaginate()
                     val local = ((saved?.charOffset ?: 0) - chapters[chapter].start)
                         .coerceIn(0, chapterLength())
                     page = paginator().pageIndexForOffset(pageStarts(chapter), local)
                     showPage()
                     computeTotalPages()
+                } catch (t: Throwable) {
+                    failOut()
                 }
             }
+        } catch (t: Throwable) {
+            failOut()
+        }
+    }
+
+    /** Last-resort visible failure: toast + close, each step guarded. */
+    private fun failOut() {
+        try {
+            if (::loadingView.isInitialized) loadingView.visibility = View.GONE
+        } catch (t: Throwable) {
+            // Nothing left to guard.
+        }
+        try {
+            Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
+        } catch (t: Throwable) {
+            // Nothing left to guard.
+        }
+        try {
+            finish()
+        } catch (t: Throwable) {
+            // Nothing left to guard.
         }
     }
 

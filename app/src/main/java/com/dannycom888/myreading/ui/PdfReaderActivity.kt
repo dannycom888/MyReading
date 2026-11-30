@@ -24,6 +24,7 @@ import com.dannycom888.myreading.R
 import com.dannycom888.myreading.data.Bookmark
 import com.dannycom888.myreading.data.Progress
 import com.dannycom888.myreading.data.Store
+import com.dannycom888.myreading.model.PdfNav
 import kotlin.concurrent.thread
 import kotlin.math.max
 import kotlin.math.min
@@ -31,8 +32,11 @@ import kotlin.math.min
 /**
  * PDF reader on android.graphics.pdf.PdfRenderer only. Fixed layout:
  * font/theme settings do not apply; no TTS. Progress and bookmarks are
- * page numbers. Pinch / double-tap zoom, tap sides to turn pages when
- * not zoomed.
+ * page numbers. Pinch / double-tap zoom; when not zoomed, a horizontal
+ * swipe or light flick turns the page (v1.0.7 — previously ONLY tap
+ * zones and the bottom buttons turned pages, so a flick did nothing
+ * at all), as do tap zones and the ‹ › buttons. All navigation
+ * decisions go through [PdfNav] so they are unit-tested.
  */
 class PdfReaderActivity : BaseActivity() {
 
@@ -51,6 +55,10 @@ class PdfReaderActivity : BaseActivity() {
     private var zoom = 1f // relative to fit
     private var lastTouchX = 0f
     private var lastTouchY = 0f
+    private var downTouchX = 0f
+    private var downTouchY = 0f
+    private var downTouchTime = 0L
+    private var lastGoodPage = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,7 +73,12 @@ class PdfReaderActivity : BaseActivity() {
                 renderer = r
                 pageCount = r?.pageCount ?: 0
                 ok = pageCount > 0
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
+                // Not just Exception: an Error here (OOM on a huge
+                // manual, a native renderer failure) used to kill
+                // this thread before runOnUiThread, leaving a black
+                // screen with no message and no way out — the same
+                // silent-death class as the giant-EPUB bug.
                 ok = false
             }
             runOnUiThread {
@@ -74,7 +87,7 @@ class PdfReaderActivity : BaseActivity() {
                     finish()
                     return@runOnUiThread
                 }
-                page = (store.progress[bookUri]?.pdfPage ?: 0).coerceIn(0, pageCount - 1)
+                page = PdfNav.clampPage(store.progress[bookUri]?.pdfPage ?: 0, pageCount)
                 image.post { renderPage() }
             }
         }
@@ -137,7 +150,32 @@ class PdfReaderActivity : BaseActivity() {
             setOnClickListener { action() }
         }
 
+    /**
+     * Render the current page, guarded end to end: a renderer or
+     * bitmap failure on one page (corrupt page object, OOM on a huge
+     * scanned sheet) must surface as a message and fall back to the
+     * last page that rendered — never crash the reader mid-book.
+     */
     private fun renderPage() {
+        try {
+            renderPageOrThrow()
+            lastGoodPage = page
+        } catch (t: Throwable) {
+            Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
+            if (lastGoodPage >= 0 && lastGoodPage != page) {
+                page = lastGoodPage
+                try {
+                    renderPageOrThrow()
+                    lastGoodPage = page
+                } catch (t2: Throwable) {
+                    // The fallback page failing too leaves the last
+                    // bitmap on screen; the toast already explained.
+                }
+            }
+        }
+    }
+
+    private fun renderPageOrThrow() {
         val r = renderer ?: return
         if (page !in 0 until pageCount) return
         r.openPage(page).use { pdfPage ->
@@ -168,7 +206,7 @@ class PdfReaderActivity : BaseActivity() {
     }
 
     private fun updateStatus() {
-        val pct = if (pageCount == 0) 0.0 else (page + 1) * 100.0 / pageCount
+        val pct = PdfNav.percent(page, pageCount)
         statusView.text = "%s   %.1f%%".format(getString(R.string.page_label, page + 1, pageCount), pct)
     }
 
@@ -176,14 +214,13 @@ class PdfReaderActivity : BaseActivity() {
         if (pageCount == 0) return
         store.progress[bookUri] = Progress(
             pdfPage = page,
-            percent = (page + 1) * 100.0 / pageCount,
+            percent = PdfNav.percent(page, pageCount),
         )
         store.saveProgress()
     }
 
     private fun turnPage(dir: Int) {
-        val target = page + dir
-        if (target !in 0 until pageCount) return
+        val target = PdfNav.turnTarget(page, dir, pageCount) ?: return
         page = target
         renderPage()
     }
@@ -251,6 +288,8 @@ class PdfReaderActivity : BaseActivity() {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 lastTouchX = ev.x; lastTouchY = ev.y
+                downTouchX = ev.x; downTouchY = ev.y
+                downTouchTime = ev.eventTime
             }
             MotionEvent.ACTION_MOVE -> {
                 if (zoom > 1.01f && ev.pointerCount == 1 && !scaleDetector.isInProgress) {
@@ -258,6 +297,27 @@ class PdfReaderActivity : BaseActivity() {
                     image.imageMatrix = matrix
                 }
                 lastTouchX = ev.x; lastTouchY = ev.y
+            }
+            MotionEvent.ACTION_UP -> {
+                // Swipe / flick page turning (v1.0.7): the gesture
+                // every other reader — and this app's text mode —
+                // turns pages with. It did not exist here at all, so
+                // flicking a PDF page was a dead gesture. Only when
+                // not zoomed and not mid-pinch; a qualifying swipe
+                // moves far enough that the tap-zone handler in the
+                // GestureDetector (which needs a near-stationary tap)
+                // never also fires for the same gesture.
+                if (zoom <= 1.01f && ev.pointerCount == 1 && !scaleDetector.isInProgress) {
+                    val dir = PdfNav.swipeTurn(
+                        dx = ev.x - downTouchX,
+                        dy = ev.y - downTouchY,
+                        durationMs = (ev.eventTime - downTouchTime).coerceAtLeast(0L),
+                        flickMinPx = dp(24).toFloat(),
+                        swipeMinPx = dp(40).toFloat(),
+                        flickVelocityPx = dp(275).toFloat(),
+                    )
+                    if (dir != 0) turnPage(dir)
+                }
             }
         }
         return true
@@ -275,7 +335,7 @@ class PdfReaderActivity : BaseActivity() {
                 pdfPage = page,
                 chapterTitle = label,
                 snippet = "",
-                percent = if (pageCount == 0) 0.0 else (page + 1) * 100.0 / pageCount,
+                percent = PdfNav.percent(page, pageCount),
                 createdAt = System.currentTimeMillis(),
             )
         )
@@ -295,7 +355,7 @@ class PdfReaderActivity : BaseActivity() {
             mine.map { "%s  %.1f%%".format(it.chapterTitle, it.percent) }
         )
         list.setOnItemClickListener { _, _, pos, _ ->
-            page = mine[pos].pdfPage.coerceIn(0, pageCount - 1)
+            page = PdfNav.clampPage(mine[pos].pdfPage, pageCount)
             renderPage()
         }
         list.setOnItemLongClickListener { _, _, pos, _ ->

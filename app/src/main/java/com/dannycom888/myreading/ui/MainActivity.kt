@@ -373,13 +373,19 @@ class MainActivity : BaseActivity() {
     }
 
     private fun openBook(book: BookEntry) {
-        val intent = if (book.format == BookFormat.PDF) {
-            Intent(this, PdfReaderActivity::class.java)
-        } else {
-            Intent(this, ReaderActivity::class.java)
+        // Guarded: a tap must never die silently — if the reader
+        // can't even start, the user gets the failure message.
+        try {
+            val intent = if (book.format == BookFormat.PDF) {
+                Intent(this, PdfReaderActivity::class.java)
+            } else {
+                Intent(this, ReaderActivity::class.java)
+            }
+            intent.putExtra(EXTRA_BOOK_URI, book.uriString)
+            startActivity(intent)
+        } catch (t: Throwable) {
+            Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
         }
-        intent.putExtra(EXTRA_BOOK_URI, book.uriString)
-        startActivity(intent)
     }
 
     override fun onResume() {

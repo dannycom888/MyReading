@@ -2,6 +2,9 @@ package com.dannycom888.myreading.model
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.zip.Inflater
 import java.util.zip.ZipInputStream
 
@@ -20,6 +23,91 @@ data class EpubBook(
 }
 
 /**
+ * Random access to an archive's bytes — the transport the EPUB
+ * parser actually needs. Implementations must never materialise the
+ * whole archive: reads are bounded slices at explicit offsets.
+ *
+ * On the phone the reader feeds the parser a [ChannelZipSource]
+ * over the SAF file descriptor, so opening a 147 MB book reads only
+ * the few MB the parser asks for (directory + OPF + spine + cover).
+ * The old device path instead read the entire stream into a
+ * ByteArray first (a ~2x-size transient with the stream copy),
+ * which is what made giant books die silently before the parser
+ * ever ran.
+ */
+interface ZipByteSource {
+    val size: Long
+
+    /**
+     * Read up to [len] bytes at [offset] into [dest] at [destOff].
+     * Returns the number of bytes read, or -1 at end of data.
+     */
+    fun readAt(offset: Long, dest: ByteArray, destOff: Int, len: Int): Int
+
+    /** Exactly [len] bytes at [offset] (fewer only at end of data). */
+    fun readRange(offset: Long, len: Int): ByteArray {
+        if (len <= 0) return ByteArray(0)
+        val out = ByteArray(len)
+        var got = 0
+        while (got < len) {
+            val n = readAt(offset + got, out, got, len - got)
+            if (n <= 0) break
+            got += n
+        }
+        return if (got == len) out else out.copyOf(got)
+    }
+}
+
+/** [ZipByteSource] over an in-memory archive (tests, small files). */
+class ByteArrayZipSource(private val bytes: ByteArray) : ZipByteSource {
+    override val size: Long get() = bytes.size.toLong()
+
+    override fun readAt(offset: Long, dest: ByteArray, destOff: Int, len: Int): Int {
+        if (offset >= bytes.size) return -1
+        val n = minOf(len.toLong(), bytes.size - offset).toInt()
+        if (n <= 0) return -1
+        System.arraycopy(bytes, offset.toInt(), dest, destOff, n)
+        return n
+    }
+}
+
+/**
+ * [ZipByteSource] over a [FileChannel] using positional reads — the
+ * channel's own position is never moved, and each read allocates
+ * nothing beyond the caller's bounded buffer. Does not own the
+ * channel; the caller closes it.
+ */
+class ChannelZipSource(
+    private val channel: FileChannel,
+    sizeOverride: Long = -1L,
+) : ZipByteSource {
+    override val size: Long =
+        if (sizeOverride >= 0) sizeOverride
+        else try {
+            channel.size()
+        } catch (t: Throwable) {
+            0L
+        }
+
+    override fun readAt(offset: Long, dest: ByteArray, destOff: Int, len: Int): Int {
+        if (offset >= size || len <= 0) return -1
+        val want = minOf(len.toLong(), size - offset).toInt()
+        val buf = ByteBuffer.wrap(dest, destOff, want)
+        var total = 0
+        while (buf.hasRemaining()) {
+            val n = try {
+                channel.read(buf, offset + total)
+            } catch (t: Throwable) {
+                -1
+            }
+            if (n < 0) break
+            total += n
+        }
+        return if (total == 0) -1 else total
+    }
+}
+
+/**
  * Minimal EPUB reader built only on java.util.zip + regex XML extraction,
  * so the exact same code runs in JVM unit tests and on Android.
  * container.xml -> OPF (manifest / spine / metadata) -> spine XHTML in
@@ -27,8 +115,10 @@ data class EpubBook(
  */
 object EpubParser {
 
-    fun parse(epubBytes: ByteArray): EpubBook {
-        val entries = EntryReader(epubBytes)
+    fun parse(epubBytes: ByteArray): EpubBook = parse(ByteArrayZipSource(epubBytes))
+
+    fun parse(source: ZipByteSource): EpubBook {
+        val entries = EntryReader(source)
         val container = entries.read("META-INF/container.xml")?.let { String(it, Charsets.UTF_8) }
             ?: throw IllegalArgumentException("not an epub: no container.xml")
         val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""").find(container)?.groupValues?.get(1)
@@ -83,22 +173,37 @@ object EpubParser {
             coverBytes = entries.read(join(opfDir, coverHref.substringBefore('#')))
         }
 
-        // Chapters from spine order.
+        // Chapters from spine order. A spine document whose text is
+        // blank but which carries an image (a scanned page, a plate,
+        // a cover page) still becomes a chapter — an explanatory
+        // placeholder page — instead of vanishing. Before v1.0.7
+        // such documents were skipped outright, so a fully
+        // image-based EPUB threw "no readable text" and a mixed one
+        // silently lost every picture page, stranding the reader.
         val sb = StringBuilder()
         val chapters = ArrayList<Chapter>()
         var chapterNo = 0
+        var imageNo = 0
         for (id in spineIds) {
             val href = manifest[id] ?: continue
             val raw = entries.read(join(opfDir, href)) ?: continue
-            val text = htmlToText(String(raw, Charsets.UTF_8)).trim()
-            if (text.isBlank()) continue
+            val html = String(raw, Charsets.UTF_8)
+            val text = htmlToText(html).trim()
+            val imageOnly = text.isBlank() && IMAGE_TAG.containsMatchIn(html)
+            if (text.isBlank() && !imageOnly) continue
             chapterNo++
+            val body = if (imageOnly) {
+                imageNo++
+                IMAGE_PAGE_TEXT
+            } else {
+                text
+            }
             val start = sb.length
             if (start > 0) sb.append("\n\n")
             val realStart = sb.length
-            sb.append(text)
+            sb.append(body)
             val name = ncxTitles[href] ?: ncxTitles[href.substringAfterLast('/')]
-                ?: defaultChapterName(text, chapterNo)
+                ?: if (imageOnly) "图片页 $imageNo" else defaultChapterName(text, chapterNo)
             chapters.add(Chapter(name, realStart, sb.length))
         }
         if (chapters.isEmpty()) throw IllegalArgumentException("epub has no readable text")
@@ -106,9 +211,12 @@ object EpubParser {
     }
 
     /** Author only (OPF dc:creator) — cheap path for the shelf placeholder. */
-    fun extractAuthor(epubBytes: ByteArray): String? {
+    fun extractAuthor(epubBytes: ByteArray): String? =
+        extractAuthor(ByteArrayZipSource(epubBytes))
+
+    fun extractAuthor(source: ZipByteSource): String? {
         return try {
-            val entries = EntryReader(epubBytes)
+            val entries = EntryReader(source)
             val container = entries.read("META-INF/container.xml")
                 ?.let { String(it, Charsets.UTF_8) } ?: return null
             val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""")
@@ -121,16 +229,19 @@ object EpubParser {
     }
 
     /** Cover image bytes only — cheap path used by the shelf (no text parse). */
-    fun extractCover(epubBytes: ByteArray): ByteArray? {
+    fun extractCover(epubBytes: ByteArray): ByteArray? =
+        extractCover(ByteArrayZipSource(epubBytes))
+
+    fun extractCover(source: ZipByteSource): ByteArray? {
         return try {
-            extractCoverOrNull(epubBytes)
+            extractCoverOrNull(source)
         } catch (t: Throwable) {
             null
         }
     }
 
-    private fun extractCoverOrNull(epubBytes: ByteArray): ByteArray? {
-        val entries = EntryReader(epubBytes)
+    private fun extractCoverOrNull(source: ZipByteSource): ByteArray? {
+        val entries = EntryReader(source)
         val container = entries.read("META-INF/container.xml")?.let { String(it, Charsets.UTF_8) } ?: return null
         val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""").find(container)?.groupValues?.get(1) ?: return null
         val opfDir = opfPath.substringBeforeLast('/', "")
@@ -204,25 +315,46 @@ object EpubParser {
         return parts.joinToString("/")
     }
 
+    /** Matches an <img> or SVG <image> reference inside a spine document. */
+    private val IMAGE_TAG = Regex("""<(img|image)\b""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Body of a placeholder chapter for an image-only spine document:
+     * the text reader cannot draw the picture, but the page exists,
+     * in spine order, and says why it is (nearly) empty — in both UI
+     * languages, since book content has no resource bundle.
+     */
+    private const val IMAGE_PAGE_TEXT =
+        "【图片页】\n" +
+            "这一页只有图片，文字阅读模式无法显示图片内容。\n\n" +
+            "[Image page]\n" +
+            "This page contains only an image, which the text reader cannot display."
+
     /** Per-entry and total caps: a zip bomb must not OOM the shelf. */
     private const val MAX_ENTRY_BYTES = 64 * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 256 * 1024 * 1024
+
+    /** The central directory itself is bookkeeping; refuse absurd ones. */
+    private const val MAX_CD_BYTES = 64L * 1024 * 1024
 
     /**
      * Unzip with size caps. A corrupt/truncated stream yields the
      * entries read so far instead of throwing — callers treat a
      * missing container/OPF as "not a readable epub".
      */
-    fun unzip(bytes: ByteArray): Map<String, ByteArray> {
+    fun unzip(bytes: ByteArray): Map<String, ByteArray> =
+        unzip(ByteArrayInputStream(bytes))
+
+    private fun unzip(input: InputStream): Map<String, ByteArray> {
         val out = LinkedHashMap<String, ByteArray>()
         var total = 0L
         try {
-            ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+            ZipInputStream(input).use { zis ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
                     val e = zis.nextEntry ?: break
                     if (!e.isDirectory) {
-                        val sink = java.io.ByteArrayOutputStream()
+                        val sink = ByteArrayOutputStream()
                         var entrySize = 0L
                         var oversized = false
                         while (true) {
@@ -249,24 +381,44 @@ object EpubParser {
         return out
     }
 
+    /** Sequential [InputStream] over a [ZipByteSource] (fallback path). */
+    private class SourceInputStream(private val source: ZipByteSource) : InputStream() {
+        private var pos = 0L
+        private val single = ByteArray(1)
+
+        override fun read(): Int {
+            val n = read(single, 0, 1)
+            return if (n < 0) -1 else single[0].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val n = source.readAt(pos, b, off, len)
+            if (n > 0) pos += n
+            return n
+        }
+    }
+
     // ------------------------------------------------- selective reading
 
     /**
      * On-demand entry access for [parse] / [extractCover] /
-     * [extractAuthor]. When the archive has a usable ZIP central
-     * directory (every well-formed EPUB does), entries are inflated
-     * ONLY when actually read — an image-heavy book's 100+ MB of
-     * pictures are never inflated or retained at open; the parser
-     * asks for container.xml, the OPF, the NCX, the spine documents
-     * and the single cover entry, nothing else. Without a usable
-     * central directory (truncated / exotic archives) it falls back
-     * to the legacy whole-archive [unzip] map, preserving the old
-     * partial-read behaviour for corrupt files.
+     * [extractAuthor], over any [ZipByteSource]. When the archive
+     * has a usable ZIP central directory (every well-formed EPUB
+     * does), entries are inflated ONLY when actually read — an
+     * image-heavy book's 100+ MB of pictures are never inflated or
+     * retained at open; the parser asks for container.xml, the OPF,
+     * the NCX, the spine documents and the single cover entry,
+     * nothing else. Without a usable central directory (truncated /
+     * exotic archives) it falls back to the legacy whole-archive
+     * [unzip] map (streamed through the source with a bounded
+     * window), preserving the old partial-read behaviour for
+     * corrupt files.
      */
-    private class EntryReader(private val bytes: ByteArray) {
-        private val directory: Map<String, CdEntry>? = readCentralDirectory(bytes)
+    private class EntryReader(private val source: ZipByteSource) {
+        private val directory: Map<String, CdEntry>? = readCentralDirectory(source)
         private val legacy: Map<String, ByteArray>? =
-            if (directory == null) unzip(bytes) else null
+            if (directory == null) unzip(SourceInputStream(source)) else null
         private val cache = HashMap<String, ByteArray?>()
         private var retainedBytes = 0L
 
@@ -274,7 +426,7 @@ object EpubParser {
             legacy?.let { return it[name] }
             if (cache.containsKey(name)) return cache[name]
             val info = directory?.get(name)
-            var data = info?.let { inflateEntry(bytes, it) }
+            var data = info?.let { inflateEntry(source, it) }
             if (data != null) {
                 if (retainedBytes + data.size > MAX_TOTAL_BYTES) {
                     data = null
@@ -305,19 +457,24 @@ object EpubParser {
      * Parse the ZIP central directory into name -> entry info, or
      * null when there is none we trust (no EOCD, ZIP64 sentinels,
      * multi-disk, out-of-bounds fields) — the caller then falls back
-     * to streaming. Pure offset bookkeeping: no entry data is read.
+     * to streaming. Reads only the archive tail (<= 64 KB + 22) and
+     * the directory itself: pure offset bookkeeping, no entry data.
      */
-    private fun readCentralDirectory(bytes: ByteArray): Map<String, CdEntry>? {
-        if (bytes.size < 22) return null
+    private fun readCentralDirectory(source: ZipByteSource): Map<String, CdEntry>? {
+        val size = source.size
+        if (size < 22) return null
         // Locate the End Of Central Directory record (signature
-        // PK\x05\x06), allowing for a trailing zip comment.
+        // PK\x05\x06), allowing for a trailing zip comment. It lives
+        // in the last 64 KB + 22 bytes at most.
+        val tailLen = minOf(size, 22L + 65535L).toInt()
+        val tail = source.readRange(size - tailLen, tailLen)
+        if (tail.size < 22) return null
         var eocd = -1
-        val floor = maxOf(0, bytes.size - 22 - 65535)
-        var i = bytes.size - 22
-        while (i >= floor) {
-            if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4B.toByte() &&
-                bytes[i + 2] == 0x05.toByte() && bytes[i + 3] == 0x06.toByte() &&
-                i + 22 + u16(bytes, i + 20) == bytes.size
+        var i = tail.size - 22
+        while (i >= 0) {
+            if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
+                tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte() &&
+                i + 22 + u16(tail, i + 20) == tail.size
             ) {
                 eocd = i
                 break
@@ -325,33 +482,35 @@ object EpubParser {
             i--
         }
         if (eocd < 0) return null
-        if (u16(bytes, eocd + 4) != 0 || u16(bytes, eocd + 6) != 0) return null // multi-disk
-        val count = u16(bytes, eocd + 10)
-        val cdSize = u32(bytes, eocd + 12)
-        val cdOffset = u32(bytes, eocd + 16)
+        if (u16(tail, eocd + 4) != 0 || u16(tail, eocd + 6) != 0) return null // multi-disk
+        val count = u16(tail, eocd + 10)
+        val cdSize = u32(tail, eocd + 12)
+        val cdOffset = u32(tail, eocd + 16)
         if (count == 0xFFFF || cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) {
             return null // ZIP64: let the streaming path handle it
         }
-        if (cdOffset + cdSize > bytes.size) return null
+        if (cdSize > MAX_CD_BYTES || cdOffset + cdSize > size) return null
+        val cd = source.readRange(cdOffset, cdSize.toInt())
+        if (cd.size.toLong() < cdSize) return null
         val out = LinkedHashMap<String, CdEntry>()
-        var p = cdOffset.toInt()
-        val end = p + cdSize.toInt()
+        var p = 0
+        val end = cd.size
         while (p + 46 <= end) {
-            if (u32(bytes, p) != 0x02014b50L) return null
-            val flags = u16(bytes, p + 8)
-            val comp = u32(bytes, p + 20)
-            val uncomp = u32(bytes, p + 24)
-            val nameLen = u16(bytes, p + 28)
-            val extraLen = u16(bytes, p + 30)
-            val commentLen = u16(bytes, p + 32)
-            val lho = u32(bytes, p + 42)
+            if (u32(cd, p) != 0x02014b50L) return null
+            val flags = u16(cd, p + 8)
+            val comp = u32(cd, p + 20)
+            val uncomp = u32(cd, p + 24)
+            val nameLen = u16(cd, p + 28)
+            val extraLen = u16(cd, p + 30)
+            val commentLen = u16(cd, p + 32)
+            val lho = u32(cd, p + 42)
             if (comp == 0xFFFFFFFFL || uncomp == 0xFFFFFFFFL || lho == 0xFFFFFFFFL) {
                 return null // ZIP64 entry: streaming fallback
             }
             if (p + 46 + nameLen > end) return null
-            val name = String(bytes, p + 46, nameLen, Charsets.UTF_8)
+            val name = String(cd, p + 46, nameLen, Charsets.UTF_8)
             out[name] = CdEntry(
-                method = u16(bytes, p + 10),
+                method = u16(cd, p + 10),
                 compressedSize = comp,
                 uncompressedSize = uncomp,
                 localHeaderOffset = lho,
@@ -364,39 +523,66 @@ object EpubParser {
 
     /**
      * Inflate (or copy, for STORED) exactly one entry, located via
-     * its local header. Null on anything unexpected — callers treat
-     * that as "entry missing", the same as the legacy map.
+     * its local header. The compressed data is pulled from the
+     * source in bounded chunks and fed to the inflater — the entry's
+     * compressed form is never materialised whole either. Null on
+     * anything unexpected — callers treat that as "entry missing",
+     * the same as the legacy map.
      */
-    private fun inflateEntry(bytes: ByteArray, e: CdEntry): ByteArray? {
+    private fun inflateEntry(source: ZipByteSource, e: CdEntry): ByteArray? {
         if (e.encrypted) return null
         if (e.uncompressedSize < 0 || e.uncompressedSize > MAX_ENTRY_BYTES) return null
         val lho = e.localHeaderOffset
-        if (lho < 0 || lho + 30 > bytes.size) return null
-        val o = lho.toInt()
-        if (u32(bytes, o) != 0x04034b50L) return null
-        val start = o + 30 + u16(bytes, o + 26) + u16(bytes, o + 28)
+        if (lho < 0 || lho + 30 > source.size) return null
+        val header = source.readRange(lho, 30)
+        if (header.size < 30 || u32(header, 0) != 0x04034b50L) return null
+        val start = lho + 30 + u16(header, 26) + u16(header, 28)
         val comp = e.compressedSize
-        if (comp < 0 || start < 0 || start + comp > bytes.size) return null
-        val compLen = comp.toInt()
+        if (comp < 0 || start < 0 || start + comp > source.size) return null
         return try {
             when (e.method) {
-                0 -> bytes.copyOfRange(start, start + compLen)
+                0 -> {
+                    val out = ByteArrayOutputStream(
+                        minOf(e.uncompressedSize, 1 shl 20).toInt().coerceAtLeast(32)
+                    )
+                    val buf = ByteArray(64 * 1024)
+                    var consumed = 0L
+                    while (consumed < comp) {
+                        val want = minOf(buf.size.toLong(), comp - consumed).toInt()
+                        val n = source.readAt(start + consumed, buf, 0, want)
+                        if (n <= 0) return null
+                        consumed += n
+                        out.write(buf, 0, n)
+                        if (out.size() > MAX_ENTRY_BYTES) return null
+                    }
+                    out.toByteArray()
+                }
                 8 -> {
                     val inflater = Inflater(true)
                     try {
-                        inflater.setInput(bytes, start, compLen)
                         val out = ByteArrayOutputStream(
                             minOf(e.uncompressedSize, 1 shl 20).toInt().coerceAtLeast(32)
                         )
-                        val buf = ByteArray(64 * 1024)
+                        val inBuf = ByteArray(64 * 1024)
+                        val outBuf = ByteArray(64 * 1024)
+                        var consumed = 0L
                         var stalls = 0
                         while (!inflater.finished()) {
-                            val n = inflater.inflate(buf)
+                            if (inflater.needsInput()) {
+                                if (consumed >= comp) break
+                                val want = minOf(inBuf.size.toLong(), comp - consumed).toInt()
+                                val n = source.readAt(start + consumed, inBuf, 0, want)
+                                if (n <= 0) break
+                                consumed += n
+                                inflater.setInput(inBuf, 0, n)
+                                continue
+                            }
+                            val n = inflater.inflate(outBuf)
                             if (n > 0) {
                                 stalls = 0
-                                out.write(buf, 0, n)
+                                out.write(outBuf, 0, n)
                                 if (out.size() > MAX_ENTRY_BYTES) return null
-                            } else if (inflater.needsInput() || inflater.needsDictionary()) {
+                            } else if (inflater.needsDictionary()) {
                                 break
                             } else if (++stalls > 3) {
                                 break

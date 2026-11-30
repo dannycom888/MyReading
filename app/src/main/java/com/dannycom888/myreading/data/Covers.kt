@@ -45,13 +45,32 @@ object Covers {
 
     data class CoverResult(val bitmap: Bitmap?, val isReal: Boolean)
 
-    /** Never throws. Falls back: disk cache → extracted cover → generated. */
+    /**
+     * Never throws. Falls back: disk cache → extracted cover →
+     * generated placeholder. Template covers (v1.0.7): when several
+     * different books share a near-identical cover picture — a
+     * publisher template with no title on it — those books are
+     * treated as coverless and get the title+author placeholder, so
+     * a shelf of identical red books becomes readable again. The
+     * decision is persisted by [TemplateCovers]; once flagged, a
+     * book short-circuits to its placeholder before the real-cover
+     * cache is even consulted, so it can never flip back.
+     */
     fun loadCover(context: Context, book: BookEntry): CoverResult {
         try {
+            val identity = TemplateCovers.identityOf(book)
+            if (TemplateCovers.isTemplate(context, identity)) {
+                return placeholderResult(context, book, template = true)
+            }
             val file = cacheFile(context, book)
             if (file.exists()) {
                 val cached = decodeFileCapped(file)
-                if (cached != null) return CoverResult(cached, isReal = true)
+                if (cached != null) {
+                    if (registerCover(context, identity, cached)) {
+                        return placeholderResult(context, book, template = true)
+                    }
+                    return CoverResult(cached, isReal = true)
+                }
             }
             val real = try {
                 generateReal(context, book)
@@ -59,6 +78,9 @@ object Covers {
                 null
             }
             if (real != null) {
+                if (registerCover(context, identity, real)) {
+                    return placeholderResult(context, book, template = true)
+                }
                 try {
                     file.parentFile?.mkdirs()
                     FileOutputStream(file).use { real.compress(Bitmap.CompressFormat.PNG, 90, it) }
@@ -67,22 +89,7 @@ object Covers {
                 }
                 return CoverResult(real, isReal = true)
             }
-            // No real cover: author-bearing placeholder (v1.0.5), itself
-            // disk-cached under its own key so the author lookup happens
-            // once per book, not on every cold start.
-            val phFile = placeholderCacheFile(context, book)
-            if (phFile.exists()) {
-                val cachedPh = decodeFileCapped(phFile)
-                if (cachedPh != null) return CoverResult(cachedPh, isReal = false)
-            }
-            val generated = generatedCover(book, extractAuthor(context, book))
-            try {
-                phFile.parentFile?.mkdirs()
-                FileOutputStream(phFile).use { generated.compress(Bitmap.CompressFormat.PNG, 90, it) }
-            } catch (t: Throwable) {
-                // Cache failure is fine; the bitmap is still returned.
-            }
-            return CoverResult(generated, isReal = false)
+            return placeholderResult(context, book, template = false)
         } catch (t: Throwable) {
             // Even cache lookup / placeholder prep must not kill the caller.
         }
@@ -90,6 +97,44 @@ object Covers {
             generatedCover(book)
         } catch (t: Throwable) {
             null
+        }
+        return CoverResult(generated, isReal = false)
+    }
+
+    /**
+     * Fingerprint a decoded real cover and record it in the
+     * template registry. True when the book is part of a template
+     * group (its cover has a near-twin on another book).
+     */
+    private fun registerCover(context: Context, identity: String, bitmap: Bitmap): Boolean {
+        val fp = CoverHashing.fingerprintOf(bitmap) ?: return false
+        return TemplateCovers.record(context, identity, fp.first, fp.second)
+    }
+
+    /**
+     * The author-bearing placeholder (v1.0.5), disk-cached under its
+     * own key so the author lookup happens once per book, not on
+     * every cold start. [template] books (a shared template cover
+     * was suppressed) use a separate key token, so their
+     * placeholders are regenerated under the template regime and
+     * never confused with a pre-flag render.
+     */
+    private fun placeholderResult(
+        context: Context,
+        book: BookEntry,
+        template: Boolean,
+    ): CoverResult {
+        val phFile = placeholderCacheFile(context, book, template)
+        if (phFile.exists()) {
+            val cachedPh = decodeFileCapped(phFile)
+            if (cachedPh != null) return CoverResult(cachedPh, isReal = false)
+        }
+        val generated = generatedCover(book, extractAuthor(context, book))
+        try {
+            phFile.parentFile?.mkdirs()
+            FileOutputStream(phFile).use { generated.compress(Bitmap.CompressFormat.PNG, 90, it) }
+        } catch (t: Throwable) {
+            // Cache failure is fine; the bitmap is still returned.
         }
         return CoverResult(generated, isReal = false)
     }
@@ -105,13 +150,21 @@ object Covers {
         return File(File(context.cacheDir, "covers"), "$key.png")
     }
 
-    private fun placeholderCacheFile(context: Context, book: BookEntry): File {
+    private fun placeholderCacheFile(
+        context: Context,
+        book: BookEntry,
+        template: Boolean = false,
+    ): File {
         // "ph1": the v1.0.5 author-bearing placeholder (big title +
         // author). Placeholders get their OWN key namespace, separate
         // from the real-cover "fit2" key, so a placeholder can never be
         // served as a real cover or vice versa; bump the token whenever
         // the placeholder rendering changes and stale ones regenerate.
-        val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size + "|ph1")
+        // "ph1tpl": the same rendering for a book whose real cover was
+        // suppressed as a shared template (v1.0.7) — a distinct key so
+        // the template decision has its own cache lineage.
+        val token = if (template) "ph1tpl" else "ph1"
+        val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size + "|" + token)
         return File(File(context.cacheDir, "covers"), "$key.png")
     }
 
@@ -123,6 +176,16 @@ object Covers {
     private fun extractAuthor(context: Context, book: BookEntry): String {
         return try {
             val uri = Uri.parse(book.uriString)
+            if (book.format == BookFormat.EPUB) {
+                // Random access through the descriptor: only the
+                // container + OPF are read, however big the book is
+                // (the whole-file byte path caps out at 128 MB and
+                // silently gave up on giant EPUBs).
+                val fromSource = withEpubSource(context, uri) {
+                    EpubParser.extractAuthor(it)
+                }
+                if (!fromSource.isNullOrBlank()) return fromSource.trim()
+            }
             val bytes = when (book.format) {
                 BookFormat.TXT -> null
                 else -> readBookBytes(context, uri)
@@ -139,6 +202,26 @@ object Covers {
             }.orEmpty().trim()
         } catch (t: Throwable) {
             ""
+        }
+    }
+
+    /**
+     * Run [block] against a random-access source over the book's
+     * file descriptor (the same device path the reader uses), or
+     * null when the provider offers no seekable descriptor.
+     */
+    private fun <T> withEpubSource(
+        context: Context,
+        uri: Uri,
+        block: (com.dannycom888.myreading.model.ZipByteSource) -> T?,
+    ): T? {
+        return try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val channel = java.io.FileInputStream(pfd.fileDescriptor).channel
+                block(com.dannycom888.myreading.model.ChannelZipSource(channel))
+            }
+        } catch (t: Throwable) {
+            null
         }
     }
 
@@ -213,8 +296,14 @@ object Covers {
         when (book.format) {
             BookFormat.EPUB -> {
                 try {
-                    val bytes = readBookBytes(context, uri)
-                    val cover = bytes?.let { EpubParser.extractCover(it) }
+                    // Descriptor source first (reads only the cover
+                    // entry, any book size); whole-file bytes as the
+                    // fallback for providers without one.
+                    val fromSource = withEpubSource(context, uri) {
+                        EpubParser.extractCover(it)
+                    }
+                    val cover = fromSource
+                        ?: readBookBytes(context, uri)?.let { EpubParser.extractCover(it) }
                     if (cover != null) decodeBytesCapped(cover)?.let { return it }
                 } catch (t: Throwable) {
                     // fall through: no real cover

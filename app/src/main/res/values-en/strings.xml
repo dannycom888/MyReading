@@ -65,6 +65,7 @@
     <string name="theme_green">Eye-care green</string>
     <string name="theme_night">Night</string>
     <string name="load_fail">Could not open this book</string>
+    <string name="loading_book">Opening…</string>
     <string name="drm_protected">This book is DRM-protected and can\'t be opened</string>
     <string name="comic_umd_unsupported">Comic UMD is not supported yet</string>
     <string name="file_missing">File not found (moved, or the storage card is not inserted)</string>

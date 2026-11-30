@@ -65,6 +65,7 @@
     <string name="theme_green">护眼绿</string>
     <string name="theme_night">夜间</string>
     <string name="load_fail">这本书打开失败</string>
+    <string name="loading_book">正在打开…</string>
     <string name="drm_protected">这本书有加密保护，打不开</string>
     <string name="comic_umd_unsupported">漫画版 UMD 暂不支持</string>
     <string name="file_missing">文件找不到了（可能被移动，或存储卡未插入）</string>
