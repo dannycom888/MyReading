@@ -68,9 +68,13 @@ class PageCurlView(context: Context) : View(context) {
         /**
          * A still long-press on the page (v1.0.8): the visible page
          * here is a bitmap, so the host drops into text-selection
-         * mode (plain text page) and the curl view hides.
+         * mode (plain text page) and the curl view hides. Carries
+         * the press point (the DOWN coordinates, in this view's
+         * space) so the host can select the word under the finger
+         * immediately — one long-press is the whole gesture
+         * (v1.0.10).
          */
-        fun onLongPressSelect()
+        fun onLongPressSelect(x: Float, y: Float)
     }
 
     var host: Host? = null
@@ -102,7 +106,7 @@ class PageCurlView(context: Context) : View(context) {
     private val longPressRunnable = Runnable {
         if (state == State.PENDING) {
             state = State.DEAD
-            host?.onLongPressSelect()
+            host?.onLongPressSelect(downX, downY)
         }
     }
 

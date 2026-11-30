@@ -1,6 +1,7 @@
 package com.dannycom888.myreading.ui
 
 import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
@@ -41,6 +42,7 @@ import kotlin.math.min
 class PdfReaderActivity : BaseActivity() {
 
     private lateinit var store: Store
+    private lateinit var bookmarkExport: BookmarkExportHelper
     private lateinit var image: ImageView
     private lateinit var statusView: TextView
 
@@ -63,6 +65,7 @@ class PdfReaderActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(filesDir)
+        bookmarkExport = BookmarkExportHelper(this, store)
         bookUri = intent.getStringExtra(MainActivity.EXTRA_BOOK_URI).orEmpty()
         buildUi()
         thread {
@@ -365,26 +368,55 @@ class PdfReaderActivity : BaseActivity() {
 
     private fun addBookmark() {
         val label = getString(R.string.page_label, page + 1, pageCount)
-        store.bookmarks.add(
-            Bookmark(
-                bookId = bookUri,
-                chapterIndex = 0,
-                charOffset = 0,
-                pdfPage = page,
-                chapterTitle = label,
-                snippet = "",
-                percent = PdfNav.percent(page, pageCount),
-                createdAt = System.currentTimeMillis(),
-            )
+        val b = Bookmark(
+            bookId = bookUri,
+            chapterIndex = 0,
+            charOffset = 0,
+            pdfPage = page,
+            chapterTitle = label,
+            snippet = "",
+            percent = PdfNav.percent(page, pageCount),
+            createdAt = System.currentTimeMillis(),
         )
+        store.bookmarks.add(b)
         store.saveBookmarks()
         Toast.makeText(this, R.string.bookmark_added, Toast.LENGTH_SHORT).show()
+        // v1.0.10: also drop a .mrb file into the MyReading folder.
+        val title = store.books.firstOrNull { it.uriString == bookUri }?.title ?: ""
+        bookmarkExport.afterBookmarkAdded(b, title)
     }
 
     private fun showBookmarks() {
         val mine = store.bookmarksOf(bookUri).sortedBy { it.pdfPage }
+        val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // v1.0.10 bookmark files: backfill export + folder status —
+        // shown even when THIS book has no bookmarks yet, because
+        // the export covers every book in the app.
+        container.addView(TextView(this).apply {
+            setText(R.string.bookmark_export_all)
+            textSize = 15f
+            setTextColor(0xFF1E88E5.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(4))
+            setOnClickListener { bookmarkExport.exportAll() }
+        })
+        container.addView(TextView(this).apply {
+            setText(bookmarkExport.folderStatusRes())
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(10))
+            if (bookmarkExport.folderStatusTappable()) {
+                setOnClickListener { bookmarkExport.pickFolder() }
+            }
+        })
         if (mine.isEmpty()) {
-            Toast.makeText(this, R.string.no_bookmarks, Toast.LENGTH_SHORT).show()
+            container.addView(TextView(this).apply {
+                setText(R.string.no_bookmarks)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, dp(16))
+            })
+            AlertDialog.Builder(this).setTitle(R.string.bookmarks).setView(container)
+                .setPositiveButton(R.string.ok, null).show()
             return
         }
         val list = ListView(this)
@@ -408,8 +440,17 @@ class PdfReaderActivity : BaseActivity() {
                 .show()
             true
         }
-        AlertDialog.Builder(this).setTitle(R.string.bookmarks).setView(list)
+        container.addView(list)
+        AlertDialog.Builder(this).setTitle(R.string.bookmarks).setView(container)
             .setPositiveButton(R.string.ok, null).show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (::bookmarkExport.isInitialized) {
+            bookmarkExport.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     override fun onPause() {

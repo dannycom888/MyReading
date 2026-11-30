@@ -37,13 +37,16 @@ import com.dannycom888.myreading.R
 import com.dannycom888.myreading.data.CoverLibraryPass
 import com.dannycom888.myreading.data.Covers
 import com.dannycom888.myreading.data.LibraryScanner
+import com.dannycom888.myreading.data.Progress
 import com.dannycom888.myreading.data.Store
 import com.dannycom888.myreading.data.TemplateCovers
 import com.dannycom888.myreading.model.AutoOpen
+import com.dannycom888.myreading.model.BookmarkFile
 import com.dannycom888.myreading.model.BookEntry
 import com.dannycom888.myreading.model.BookFormat
 import com.dannycom888.myreading.model.ShelfGesture
 import com.dannycom888.myreading.model.ShelfGrouping
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
@@ -91,6 +94,19 @@ class MainActivity : BaseActivity() {
         super.onCreate(savedInstanceState)
         store = Store(filesDir)
         buildUi()
+        // v1.0.10: launched by tapping a .mrb bookmark file — that
+        // explicit intent WINS over the auto-open below: the user
+        // asked for one specific place in one specific book.
+        if (isBookmarkLaunch(intent)) {
+            if (store.settings.rootUri.isEmpty()) {
+                showPickPrompt()
+            } else {
+                refreshShelf()
+                rescan()
+            }
+            handleBookmarkFile(intent?.data)
+            return
+        }
         if (store.settings.rootUri.isEmpty()) {
             showPickPrompt()
         } else {
@@ -428,6 +444,73 @@ class MainActivity : BaseActivity() {
         updateViewMode()
         if (items.isEmpty() && store.settings.rootUri.isNotEmpty() && searchQuery.isEmpty()) {
             Toast.makeText(this, R.string.empty_folder, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) setIntent(intent)
+        if (isBookmarkLaunch(intent)) handleBookmarkFile(intent?.data)
+    }
+
+    /** True when this launch came from tapping a .mrb bookmark file. */
+    private fun isBookmarkLaunch(intent: Intent?): Boolean =
+        intent?.action == Intent.ACTION_VIEW && intent.data != null
+
+    /**
+     * Open a tapped .mrb bookmark file (v1.0.10): read + parse it
+     * off the UI thread (content:// from MediaStore or a documents
+     * provider, or a plain file path — the stream read covers all
+     * three), resolve the book against the library index, stamp
+     * the file's position as the book's saved progress — the same
+     * contract as tapping the bookmark inside the app, since the
+     * readers restore from progress — and open the right reader.
+     * A file that isn't ours, or whose book has left the library,
+     * lands on the shelf with a clear message: never a crash,
+     * never a silent dead end.
+     */
+    private fun handleBookmarkFile(uri: Uri?) {
+        if (uri == null) return
+        pool.execute {
+            val data = try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_BOOKMARK_BYTES) break
+                        out.write(buf, 0, n)
+                    }
+                    BookmarkFile.decode(String(out.toByteArray(), Charsets.UTF_8))
+                }
+            } catch (t: Throwable) {
+                null
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (data == null) {
+                    Toast.makeText(this, R.string.bookmark_bad_file, Toast.LENGTH_LONG)
+                        .show()
+                    return@runOnUiThread
+                }
+                val book = BookmarkFile.resolve(data, store.books)
+                if (book == null) {
+                    Toast.makeText(this, R.string.bookmark_book_gone, Toast.LENGTH_LONG)
+                        .show()
+                    return@runOnUiThread
+                }
+                store.progress[book.uriString] = Progress(
+                    chapterIndex = data.chapterIndex,
+                    charOffset = data.charOffset,
+                    pdfPage = data.pdfPage,
+                    percent = data.percent,
+                )
+                store.saveProgress()
+                openBook(book)
+            }
         }
     }
 
@@ -926,5 +1009,8 @@ class MainActivity : BaseActivity() {
         const val EXTRA_BOOK_URI = "book_uri"
         const val WECHAT_ID = "danny441882"
         private const val REQ_PICK_TREE = 1001
+
+        /** A real .mrb is ~300 bytes; this cap only stops abuse. */
+        private const val MAX_BOOKMARK_BYTES = 256 * 1024
     }
 }

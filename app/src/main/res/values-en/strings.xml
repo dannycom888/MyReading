@@ -34,6 +34,15 @@
     <string name="bookmark_deleted">Bookmark deleted</string>
     <string name="no_bookmarks">No bookmarks yet</string>
     <string name="delete_bookmark_q">Delete this bookmark?</string>
+    <string name="bookmark_folder_auto">Bookmark folder: Documents/MyReading (automatic)</string>
+    <string name="bookmark_folder_saf">Bookmark folder: MyReading (custom location, tap to change)</string>
+    <string name="bookmark_folder_unset">Bookmark folder not set (tap to choose)</string>
+    <string name="bookmark_export_all">Export all bookmarks to the MyReading folder</string>
+    <string name="bookmark_exported">Exported %1$d bookmark file(s)</string>
+    <string name="bookmark_export_failed">Bookmark file export failed</string>
+    <string name="bookmark_pick_folder">Pick a location; bookmark files go into a MyReading folder inside it</string>
+    <string name="bookmark_book_gone">This book is no longer in your library</string>
+    <string name="bookmark_bad_file">Unrecognised bookmark file</string>
     <string name="font_size">Font size</string>
     <string name="font_a_minus">A-</string>
     <string name="font_a_plus">A+</string>
@@ -49,6 +58,7 @@
     <string name="font_kai">Kai (bold)</string>
     <string name="font_system">System default</string>
     <string name="font_external">External font</string>
+    <string name="font_dual">Kai (Chinese) + System (English)</string>
     <string name="font_pick_file">Choose font file</string>
     <string name="font_current">Current external font: %1$s</string>
     <string name="font_none">No external font chosen yet</string>
@@ -79,9 +89,10 @@
     <string name="translate_original">Original</string>
     <string name="translate_result">Translation</string>
     <string name="translate_dict">Dictionary</string>
+    <string name="dict_lookup">Dictionary</string>
+    <string name="dict_not_installed">My Dictionary is not installed</string>
     <string name="speak">Pronounce</string>
     <string name="speak_no_voice">No voice available for this language. Install its voice data in system Settings → Text-to-speech → Install voice data, then try again.</string>
-    <string name="select_hint">Long-press to select text; drag the handles to select a passage. Tap the page to exit selection.</string>
     <string name="load_fail">Could not open this book</string>
     <string name="loading_book">Opening…</string>
     <string name="drm_protected">This book is DRM-protected and can\'t be opened</string>

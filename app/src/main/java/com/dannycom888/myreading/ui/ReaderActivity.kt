@@ -1,6 +1,7 @@
 package com.dannycom888.myreading.ui
 
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -43,6 +44,7 @@ import com.dannycom888.myreading.data.Translator
 import com.dannycom888.myreading.model.BookFormat
 import com.dannycom888.myreading.model.Chapter
 import com.dannycom888.myreading.model.ChapterSplitter
+import com.dannycom888.myreading.model.DictLookup
 import com.dannycom888.myreading.model.EpubParser
 import com.dannycom888.myreading.model.FontChoice
 import com.dannycom888.myreading.model.LangDetect
@@ -55,6 +57,7 @@ import com.dannycom888.myreading.model.TranslateLogic
 import com.dannycom888.myreading.model.TranslateOutcome
 import com.dannycom888.myreading.model.TtsVoiceFilter
 import com.dannycom888.myreading.model.VoiceInfo
+import com.dannycom888.myreading.model.WordRange
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -76,6 +79,7 @@ import kotlin.concurrent.thread
 class ReaderActivity : BaseActivity() {
 
     private lateinit var store: Store
+    private lateinit var bookmarkExport: BookmarkExportHelper
     private lateinit var pageView: TextView
     private lateinit var scrollView: FlowScrollView
     private lateinit var scrollText: TextView
@@ -140,6 +144,9 @@ class ReaderActivity : BaseActivity() {
         /** Menu id of our 翻译 item in the selection toolbar. */
         const val MENU_TRANSLATE_ID = 1001
 
+        /** Menu id of our 查字典 item in the selection toolbar. */
+        const val MENU_DICT_ID = 1002
+
         /** Activity-result code for the external-font SAF picker. */
         const val REQ_PICK_FONT = 7331
 
@@ -168,6 +175,7 @@ class ReaderActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(filesDir)
+        bookmarkExport = BookmarkExportHelper(this, store)
         lastLandscape = isLandscape()
         bookUri = intent.getStringExtra(MainActivity.EXTRA_BOOK_URI).orEmpty()
         val book = store.books.firstOrNull { it.uriString == bookUri }
@@ -1066,11 +1074,53 @@ class ReaderActivity : BaseActivity() {
         if (t is Spannable) Selection.removeSelection(t)
     }
 
-    private fun enterSelectionMode() {
+    private fun enterSelectionMode(x: Float, y: Float) {
         if (!loaded || isFinishing || selectMode) return
         selectMode = true
         curlView.visibility = View.GONE
-        Toast.makeText(this, R.string.select_hint, Toast.LENGTH_LONG).show()
+        // v1.0.10, per the user's device report: NO hint toast
+        // ("能不能不出现提示"), and no second long-press either —
+        // the word under the finger is selected right away, so the
+        // handles and the selection toolbar （翻译 included) come
+        // up from the one long-press that brought us here. If the
+        // programmatic pick can't run (no layout yet, non-spannable
+        // text), the mode still stands and a manual long-press on
+        // the text page works as before — just silently.
+        startSelectionAt(x, y)
+    }
+
+    /**
+     * Select the word at the curl press point (x, y — the two
+     * page layers share one frame, so the point is pageView-local
+     * too) on the freshly revealed text page. The offset comes
+     * from the page's own layout; the word boundaries from
+     * [WordRange] (BreakIterator — the framework picker's own
+     * segmentation). Setting the selection on the focused,
+     * selectable pageView makes its Editor raise the handles and
+     * the floating toolbar, exactly as a native long-press would.
+     */
+    private fun startSelectionAt(x: Float, y: Float) {
+        try {
+            val layout = pageView.layout ?: return
+            val text = pageView.text as? Spannable ?: return
+            if (text.isEmpty()) return
+            val lx = x - pageView.totalPaddingLeft + pageView.scrollX
+            val ly = (y - pageView.totalPaddingTop + pageView.scrollY).coerceAtLeast(0f)
+            val line = layout.getLineForVertical(ly.toInt())
+            val offset = layout.getOffsetForHorizontal(line, lx)
+            val locale = if (LangDetect.isChineseDominant(fullText.take(2000))) {
+                Locale.SIMPLIFIED_CHINESE
+            } else {
+                Locale.ENGLISH
+            }
+            val (start, end) = WordRange.around(text, offset, locale)
+            if (end <= start) return
+            pageView.requestFocus()
+            Selection.setSelection(text, start, end)
+        } catch (t: Throwable) {
+            // Selection is a convenience layer over the mode swap;
+            // any failure leaves manual selection available.
+        }
     }
 
     private fun exitSelectionMode() {
@@ -1083,22 +1133,24 @@ class ReaderActivity : BaseActivity() {
     }
 
     /**
-     * Adds our 翻译 item to the framework selection toolbar of
-     * [owner] — the page view in page mode, the scroll text in
-     * scroll mode; the selection is read from whichever view the
-     * user actually selected in.
+     * Adds our 翻译 and 查字典 items to the framework selection
+     * toolbar of [owner] — the page view in page mode (the curl
+     * selection layer selects on that same view), the scroll text
+     * in scroll mode; the selection is read from whichever view
+     * the user actually selected in.
      */
     private fun makeSelectionCallback(owner: TextView): ActionMode.Callback =
         object : ActionMode.Callback {
             override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
                 menu.add(Menu.NONE, MENU_TRANSLATE_ID, 100, R.string.translate)
+                menu.add(Menu.NONE, MENU_DICT_ID, 101, R.string.dict_lookup)
                 return true
             }
 
             override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
 
             override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
-                if (item.itemId != MENU_TRANSLATE_ID) return false
+                if (item.itemId != MENU_TRANSLATE_ID && item.itemId != MENU_DICT_ID) return false
                 val s = owner.selectionStart
                 val e = owner.selectionEnd
                 val text = if (s >= 0 && e > s && e <= owner.text.length) {
@@ -1107,12 +1159,44 @@ class ReaderActivity : BaseActivity() {
                     ""
                 }
                 mode.finish()
-                if (text.isNotBlank()) showTranslateDialog(text)
+                when (item.itemId) {
+                    MENU_TRANSLATE_ID -> if (text.isNotBlank()) showTranslateDialog(text)
+                    MENU_DICT_ID -> DictLookup.requestFor(text)?.let { openInDictionary(it) }
+                }
                 return true
             }
 
             override fun onDestroyActionMode(mode: ActionMode) {}
         }
+
+    /**
+     * 查字典： fire the selection at My Dictionary via the
+     * standard ACTION_PROCESS_TEXT intent, explicitly addressed
+     * to its package. Resolution is checked first (the manifest's
+     * <queries> entry keeps the package visible on Android 11+);
+     * an unresolvable target — app missing, or installed without
+     * a PROCESS_TEXT handler — lands on the 未安装『我的字典』
+     * toast, and a resolve/start race is caught the same way.
+     * Never a crash, never silence.
+     */
+    private fun openInDictionary(request: DictLookup.Request) {
+        val intent = Intent(request.action).apply {
+            setPackage(request.packageName)
+            type = request.mimeType
+            putExtra(Intent.EXTRA_PROCESS_TEXT, request.text)
+            putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, request.readOnly)
+        }
+        val resolved = packageManager.queryIntentActivities(intent, 0).isNotEmpty()
+        if (DictLookup.decide(resolved) != DictLookup.Decision.LAUNCH) {
+            Toast.makeText(this, R.string.dict_not_installed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.dict_not_installed, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     /**
      * Translation popup: the original selection, a 翻译中… state,
@@ -1280,7 +1364,7 @@ class ReaderActivity : BaseActivity() {
 
         override fun onCenterTap() = toggleMenu()
 
-        override fun onLongPressSelect() = enterSelectionMode()
+        override fun onLongPressSelect(x: Float, y: Float) = enterSelectionMode(x, y)
     }
 
     /**
@@ -1390,23 +1474,43 @@ class ReaderActivity : BaseActivity() {
                 val pct = if (fullText.isEmpty()) 0.0 else offset * 100.0 / fullText.length
                 val snippet = fullText.substring(offset, minOf(fullText.length, offset + 60))
                     .replace("\n", " ")
-                store.bookmarks.add(
-                    Bookmark(
-                        bookId = bookUri,
-                        chapterIndex = chapter,
-                        charOffset = offset,
-                        pdfPage = 0,
-                        chapterTitle = chapters.getOrNull(chapter)?.title ?: "",
-                        snippet = snippet,
-                        percent = pct,
-                        createdAt = System.currentTimeMillis(),
-                    )
+                val b = Bookmark(
+                    bookId = bookUri,
+                    chapterIndex = chapter,
+                    charOffset = offset,
+                    pdfPage = 0,
+                    chapterTitle = chapters.getOrNull(chapter)?.title ?: "",
+                    snippet = snippet,
+                    percent = pct,
+                    createdAt = System.currentTimeMillis(),
                 )
+                store.bookmarks.add(b)
                 store.saveBookmarks()
                 Toast.makeText(this@ReaderActivity, R.string.bookmark_added, Toast.LENGTH_SHORT).show()
+                // v1.0.10: also drop a .mrb file into the
+                // MyReading folder (silent on the MediaStore path).
+                bookmarkExport.afterBookmarkAdded(b, bookTitle)
             }
         }
         container.addView(add)
+        // v1.0.10 bookmark files: backfill export + folder status.
+        container.addView(TextView(this).apply {
+            setText(R.string.bookmark_export_all)
+            textSize = 15f
+            setTextColor(0xFF1E88E5.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(4))
+            setOnClickListener { bookmarkExport.exportAll() }
+        })
+        container.addView(TextView(this).apply {
+            setText(bookmarkExport.folderStatusRes())
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(10))
+            if (bookmarkExport.folderStatusTappable()) {
+                setOnClickListener { bookmarkExport.pickFolder() }
+            }
+        })
         if (mine.isEmpty()) {
             container.addView(TextView(this).apply {
                 setText(R.string.no_bookmarks)
@@ -1466,15 +1570,20 @@ class ReaderActivity : BaseActivity() {
             setPadding(dp(20), dp(12), dp(20), dp(4))
         }
         container.addView(TextView(this).apply { setText(R.string.setting_font); textSize = 15f })
-        val fontGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        // Vertical since v1.0.10: the fourth option's label
+        // (中文楷体 + 英文系统) is too long for the old horizontal row.
+        val fontGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val rbKai = RadioButton(this).apply { setText(R.string.font_kai); id = 1 }
         val rbSys = RadioButton(this).apply { setText(R.string.font_system); id = 2 }
         val rbExt = RadioButton(this).apply { setText(R.string.font_external); id = 3 }
+        val rbDual = RadioButton(this).apply { setText(R.string.font_dual); id = 4 }
         fontGroup.addView(rbKai); fontGroup.addView(rbSys); fontGroup.addView(rbExt)
+        fontGroup.addView(rbDual)
         fontGroup.check(
             when (s.fontMode) {
                 FontChoice.SYSTEM -> 2
                 FontChoice.EXTERNAL -> 3
+                FontChoice.DUAL -> 4
                 else -> 1
             }
         )
@@ -1487,6 +1596,11 @@ class ReaderActivity : BaseActivity() {
                 }
                 2 -> {
                     s.fontMode = FontChoice.SYSTEM
+                    store.saveSettings()
+                    onFontSettingsChanged()
+                }
+                4 -> {
+                    s.fontMode = FontChoice.DUAL
                     store.saveSettings()
                     onFontSettingsChanged()
                 }
@@ -1699,6 +1813,9 @@ class ReaderActivity : BaseActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (::bookmarkExport.isInitialized &&
+            bookmarkExport.onActivityResult(requestCode, resultCode, data)
+        ) return
         if (requestCode != REQ_PICK_FONT || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         installExternalFont(uri)

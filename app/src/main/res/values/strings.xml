@@ -34,6 +34,15 @@
     <string name="bookmark_deleted">书签已删除</string>
     <string name="no_bookmarks">还没有书签</string>
     <string name="delete_bookmark_q">删除这个书签？</string>
+    <string name="bookmark_folder_auto">书签文件夹：Documents/MyReading（自动）</string>
+    <string name="bookmark_folder_saf">书签文件夹：MyReading（自选位置，点此更改）</string>
+    <string name="bookmark_folder_unset">书签文件夹未设置（点此选择）</string>
+    <string name="bookmark_export_all">导出全部书签到 MyReading 文件夹</string>
+    <string name="bookmark_exported">已导出 %1$d 个书签文件</string>
+    <string name="bookmark_export_failed">书签文件导出失败</string>
+    <string name="bookmark_pick_folder">请选择一个位置，书签文件会放进其中的 MyReading 文件夹</string>
+    <string name="bookmark_book_gone">这本书已不在书库中</string>
+    <string name="bookmark_bad_file">书签文件无法识别</string>
     <string name="font_size">字号</string>
     <string name="font_a_minus">A-</string>
     <string name="font_a_plus">A+</string>
@@ -49,6 +58,7 @@
     <string name="font_kai">楷体（加粗）</string>
     <string name="font_system">系统默认</string>
     <string name="font_external">外部字体</string>
+    <string name="font_dual">中文楷体 + 英文系统</string>
     <string name="font_pick_file">选择字体文件</string>
     <string name="font_current">当前外部字体：%1$s</string>
     <string name="font_none">尚未选择外部字体</string>
@@ -79,9 +89,10 @@
     <string name="translate_original">原文</string>
     <string name="translate_result">译文</string>
     <string name="translate_dict">词典</string>
+    <string name="dict_lookup">查字典</string>
+    <string name="dict_not_installed">未安装『我的字典』</string>
     <string name="speak">发音</string>
     <string name="speak_no_voice">该语言没有可用的语音。请先到系统「设置 → 文字转语音 → 安装语音数据」里下载这个语言的语音，再回来发音。</string>
-    <string name="select_hint">长按选择文字，拖动两端手柄可选择段落；轻点页面退出选择</string>
     <string name="load_fail">这本书打开失败</string>
     <string name="loading_book">正在打开…</string>
     <string name="drm_protected">这本书有加密保护，打不开</string>

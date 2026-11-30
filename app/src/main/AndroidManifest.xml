@@ -10,6 +10,16 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Package visibility (Android 11+): the selection 查字典
+         action resolves My Dictionary's PROCESS_TEXT handler
+         before firing at it; without this declaration the query
+         would come back empty on a modern device even with the
+         dictionary installed. A visibility declaration, not a
+         permission. -->
+    <queries>
+        <package android:name="com.dannycom888.mydictionary" />
+    </queries>
+
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
@@ -26,6 +36,32 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Bookmark files (.mrb, v1.0.10): tapping one in a
+                 file manager opens the book at the bookmarked
+                 position. Custom extensions associate
+                 inconsistently across Android file managers, so
+                 two nets: (1) our own MIME type — what MediaStore
+                 records for the files the app writes into
+                 Documents/MyReading; (2) a */* + pathPattern net
+                 for managers that resolve by extension. A manager
+                 that offers neither still lets the user pick
+                 My Reading via "open with" in most cases. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/x-myreading-bookmark" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.mrb" />
+                <data android:pathPattern=".*\\..*\\.mrb" />
             </intent-filter>
         </activity>
 

@@ -30,7 +30,7 @@ data class Settings(
     var lang: String = "zh",
     var rootUri: String = "",
     var useKaiFont: Boolean = true, // legacy mirror of fontMode == "kai"
-    var fontMode: String = "kai", // kai / system / external (FontChoice)
+    var fontMode: String = "kai", // kai / system / external / dual (FontChoice)
     var externalFontName: String = "", // display name of the picked external font
     var fontSizeSp: Float = 20f,
     var lineSpacing: Float = 1.5f,
@@ -40,6 +40,12 @@ data class Settings(
     var pageTurnMode: String = "curl", // curl = 仿真 / slide = 平移 / none = 无 / scroll = 滚动
     var ttsVoiceName: String = "", // engine voice id; "" = engine default
     var lastReadUri: String = "", // last book opened in a reader; "" = none yet
+    // v1.0.10 bookmark files: SAF tree the user picked as the
+    // FALLBACK bookmark-folder parent ("" = not picked). Only used
+    // when the zero-interaction MediaStore path is unavailable
+    // (pre-Android 10 or a failed insert); on API 29+ the files go
+    // to Documents/MyReading via MediaStore with no pick at all.
+    var bookmarkTreeUri: String = "",
 )
 
 /**
@@ -102,6 +108,7 @@ class Store(private val dir: File) {
                     } ?: "curl"
                 "ttsVoice" -> settings.ttsVoiceName = dec(p[1])
                 "lastRead" -> settings.lastReadUri = dec(p[1])
+                "bookmarkTree" -> settings.bookmarkTreeUri = dec(p[1])
             }
         }
         // Font-mode migration: pre-v1.0.8 settings carry only the
@@ -178,6 +185,7 @@ class Store(private val dir: File) {
                 "pageTurn\t${s.pageTurnMode}",
                 "ttsVoice\t${enc(s.ttsVoiceName)}",
                 "lastRead\t${enc(s.lastReadUri)}",
+                "bookmarkTree\t${enc(s.bookmarkTreeUri)}",
             )
         )
     }
