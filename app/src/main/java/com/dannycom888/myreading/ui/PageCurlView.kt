@@ -11,11 +11,11 @@ import android.graphics.Path
 import android.graphics.Shader
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.AccelerateDecelerateInterpolator
-import android.view.animation.DecelerateInterpolator
-import com.dannycom888.myreading.model.CurlCorner
+import android.view.animation.PathInterpolator
 import com.dannycom888.myreading.model.CurlGeometry
 import com.dannycom888.myreading.model.CurlPoint
+import kotlin.math.PI
+import kotlin.math.ceil
 import kotlin.math.hypot
 
 /**
@@ -25,16 +25,22 @@ import kotlin.math.hypot
  * bitmaps from the same pagination the TextView uses, so the page seen
  * mid-gesture is always the page the gesture started from / lands on.
  *
- * Model (see [CurlGeometry]): the current page folds along the
- * perpendicular bisector of corner→touch. The flat part keeps showing
- * the current page; the flipped part shows its shaded back (faded,
- * mirrored print showing through); the target page is revealed where
- * the flipped part used to lie, with a soft shadow along the fold.
+ * Touch-anchored soft curl (see [CurlGeometry]), Moon+ style: the
+ * anchor is chosen by where the finger went down — near the top or
+ * bottom of an edge the sheet peels from that corner (diagonal
+ * roll), mid-edge it rolls from the edge point at the grab height.
+ * The roll axis is perpendicular to the live drag vector, so the
+ * fold tilts as the finger pushes. The sheet wraps a cylinder
+ * instead of folding flat: it is drawn as a bitmap mesh warped
+ * through the arc mapping, shaded per-vertex, with the page's back
+ * (paper + faded mirrored print) overlaid where the sheet has
+ * rolled past vertical.
  *
  * Gestures mirror the classic reader zones: drag left = next page,
- * drag right = previous page, tap left/right thirds = animated turn,
- * tap centre = host menu. Releasing a drag with the finger past the
- * middle completes the turn; before that it springs back.
+ * drag right = previous page, tap left/right thirds = animated turn
+ * (anchored at the bottom corner), tap centre = host menu.
+ * Releasing a drag with the finger past the middle completes the
+ * turn; before that the sheet settles back to its anchor.
  */
 class PageCurlView(context: Context) : View(context) {
 
@@ -62,7 +68,7 @@ class PageCurlView(context: Context) : View(context) {
     private var underBmp: Bitmap? = null
     private var dir = 0
     private var target: Pair<Int, Int>? = null
-    private var corner: CurlCorner = CurlCorner.BOTTOM_RIGHT
+    private var anchor = CurlPoint(0f, 0f)
     private var touchPt = CurlPoint(0f, 0f)
     private var downX = 0f
     private var downY = 0f
@@ -87,7 +93,7 @@ class PageCurlView(context: Context) : View(context) {
                     State.PENDING -> {
                         if (hypot(event.x - downX, event.y - downY) > touchSlop()) {
                             val d = if (event.x < downX) 1 else -1
-                            state = if (beginTurn(d, downX, downY)) State.DRAGGING else State.DEAD
+                            state = if (beginTurn(d, downY)) State.DRAGGING else State.DEAD
                             if (state == State.DRAGGING) updateDrag(event.x, event.y)
                         }
                     }
@@ -110,12 +116,10 @@ class PageCurlView(context: Context) : View(context) {
                     State.DRAGGING -> {
                         val complete = if (dir > 0) event.x < width / 2f else event.x > width / 2f
                         if (complete) {
-                            animateTouch(farTarget(), commit = true, durationMs = 260)
+                            val dest = farTarget()
+                            animateTouch(dest, commit = true, durationMs = settleDuration(dest, 380, 600))
                         } else {
-                            animateTouch(
-                                CurlGeometry.cornerPoint(width.toFloat(), height.toFloat(), corner),
-                                commit = false, durationMs = 220,
-                            )
+                            animateTouch(anchor, commit = false, durationMs = settleDuration(anchor, 300, 460))
                         }
                     }
                     else -> state = State.IDLE
@@ -124,10 +128,7 @@ class PageCurlView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_CANCEL -> {
                 if (state == State.DRAGGING) {
-                    animateTouch(
-                        CurlGeometry.cornerPoint(width.toFloat(), height.toFloat(), corner),
-                        commit = false, durationMs = 200,
-                    )
+                    animateTouch(anchor, commit = false, durationMs = settleDuration(anchor, 300, 460))
                 } else {
                     state = State.IDLE
                 }
@@ -137,19 +138,40 @@ class PageCurlView(context: Context) : View(context) {
         return true
     }
 
-    /** Corner follows the finger's delta from the grab point. */
+    /**
+     * The geometry's touch point is the anchor displaced by the
+     * finger's travel from the grab point, so the peel grows exactly
+     * with the drag (and the roll axis follows the drag direction)
+     * no matter where on the edge the finger landed.
+     */
     private fun updateDrag(x: Float, y: Float) {
-        val c = CurlGeometry.cornerPoint(width.toFloat(), height.toFloat(), corner)
-        val nx = c.x + (x - downX)
-        val ny = c.y + (y - downY)
         touchPt = CurlPoint(
-            nx.coerceIn(-width * 0.45f, width * 1.45f),
-            ny.coerceIn(-height * 0.2f, height * 1.2f),
+            (anchor.x + (x - downX)).coerceIn(-width * 0.45f, width * 1.45f),
+            (anchor.y + (y - downY)).coerceIn(-height * 0.2f, height * 1.2f),
         )
         invalidate()
     }
 
-    /** Where the corner flies to when a turn completes. */
+    /**
+     * Ease for every settle animation: a cubic ease-out — quick lift
+     * off the page, then a long gentle landing. No linear segment, so
+     * the sheet never moves like a rigid slider.
+     */
+    private val easeOutSoft = PathInterpolator(0.215f, 0.61f, 0.355f, 1f)
+
+    /**
+     * Settle duration scaled by the horizontal distance the touch
+     * point still has to travel, clamped to [minMs, maxMs]: a
+     * nearly-done turn lands at the floor, a full sweep gets the
+     * full heavy arc.
+     */
+    private fun settleDuration(to: CurlPoint, minMs: Long, maxMs: Long): Long {
+        val frac = (kotlin.math.abs(to.x - touchPt.x) / maxOf(1f, width.toFloat()))
+            .coerceIn(0f, 1f)
+        return minMs + ((maxMs - minMs) * frac).toLong()
+    }
+
+    /** Where the touch point flies to when a turn completes. */
     private fun farTarget(): CurlPoint {
         val w = width.toFloat()
         return if (dir > 0) {
@@ -161,23 +183,23 @@ class PageCurlView(context: Context) : View(context) {
 
     private fun tapTurn(d: Int) {
         if (host?.canTurn(d) != true) return
-        val startX = if (d > 0) width.toFloat() else 0f
-        if (!beginTurn(d, startX, height.toFloat())) return
-        // Start a hair inside the corner so the first frame has a fold.
-        val c = CurlGeometry.cornerPoint(width.toFloat(), height.toFloat(), corner)
+        // Fixed comfortable anchor for tap turns: the bottom corner.
+        if (!beginTurn(d, height.toFloat())) return
+        // Start a hair inside the anchor so the first frame has a roll.
         touchPt = CurlPoint(
-            c.x + if (d > 0) -dp(6f) else dp(6f),
-            c.y - dp(6f),
+            anchor.x + if (d > 0) -dp(6f) else dp(6f),
+            anchor.y - dp(6f),
         )
         state = State.ANIMATING
-        animateTouch(farTarget(), commit = true, durationMs = 330)
+        animateTouch(farTarget(), commit = true, durationMs = 560)
     }
 
     /**
-     * Snapshot the pages and set up the fold. False when the turn is
-     * impossible (first/last page) or bitmaps can't be made.
+     * Snapshot the pages and fix the anchor from the grab height.
+     * False when the turn is impossible (first/last page) or bitmaps
+     * can't be made.
      */
-    private fun beginTurn(d: Int, grabX: Float, grabY: Float): Boolean {
+    private fun beginTurn(d: Int, grabY: Float): Boolean {
         val h = host ?: return false
         val t = h.peekTargetPage(d) ?: return false
         val front = h.snapshotCurrentPage() ?: return false
@@ -190,14 +212,8 @@ class PageCurlView(context: Context) : View(context) {
         underBmp = under
         dir = d
         target = t
-        val top = grabY < height / 2f
-        corner = when {
-            d > 0 && top -> CurlCorner.TOP_RIGHT
-            d > 0 -> CurlCorner.BOTTOM_RIGHT
-            top -> CurlCorner.TOP_LEFT
-            else -> CurlCorner.BOTTOM_LEFT
-        }
-        touchPt = CurlGeometry.cornerPoint(width.toFloat(), height.toFloat(), corner)
+        anchor = CurlGeometry.anchorPoint(width.toFloat(), height.toFloat(), d, grabY)
+        touchPt = anchor
         invalidate()
         return true
     }
@@ -214,8 +230,7 @@ class PageCurlView(context: Context) : View(context) {
         state = State.ANIMATING
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = durationMs
-        anim.interpolator = if (commit) AccelerateDecelerateInterpolator()
-        else DecelerateInterpolator()
+        anim.interpolator = easeOutSoft
         anim.addUpdateListener {
             val f = it.animatedValue as Float
             touchPt = CurlPoint(
@@ -247,7 +262,7 @@ class PageCurlView(context: Context) : View(context) {
         animator = null
         anim?.cancel()
         // Whether the interrupted animation was heading to a commit is
-        // not tracked separately; the safe settle is: if the fold had
+        // not tracked separately; the safe settle is: if the roll had
         // swept past the middle, complete the turn, else drop it.
         val tgt = target
         val pastMiddle = if (dir > 0) touchPt.x < width / 2f else touchPt.x > width / 2f
@@ -281,6 +296,11 @@ class PageCurlView(context: Context) : View(context) {
     // -------------------------------------------------------------- draw
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val meshPaint = Paint().apply { isFilterBitmap = true }
+    private var meshCols = 0
+    private var meshRows = 0
+    private var meshVerts = FloatArray(0)
+    private var meshColors = IntArray(0)
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -289,44 +309,56 @@ class PageCurlView(context: Context) : View(context) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val line = CurlGeometry.foldLine(w, h, corner, touchPt)
-        if (line == null) {
+        val frame = CurlGeometry.solveCurl(
+            w, h, anchor, touchPt, CurlGeometry.rollRadius(w, h),
+        )
+        if (frame == null) {
             canvas.drawBitmap(front, 0f, 0f, null)
             return
         }
-        val cornerPt = CurlGeometry.cornerPoint(w, h, corner)
+        val line = CurlGeometry.frameLine(frame)
 
         // 1) The page being revealed, full-frame.
         canvas.drawBitmap(under, 0f, 0f, null)
 
-        // 2) Soft shadow the curl casts on the revealed page, along the
-        // fold inside the region the flap used to cover.
+        // 2) Soft shadow the roll casts on the revealed page, hugging
+        // the tangent line inside the region the sheet used to cover.
         val flapPoly = CurlGeometry.flapPolygon(w, h, line)
         if (flapPoly.size >= 3) {
+            val ex = frame.fx + frame.nx * frame.radius * 1.2f
+            val ey = frame.fy + frame.ny * frame.radius * 1.2f
             val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
-                    line.mx, line.my, cornerPt.x, cornerPt.y,
-                    intArrayOf(0x66000000, 0x00000000),
-                    floatArrayOf(0f, 0.5f),
+                    frame.fx, frame.fy, ex, ey,
+                    intArrayOf(0x59000000, 0x00000000),
+                    floatArrayOf(0f, 1f),
                     Shader.TileMode.CLAMP,
                 )
             }
             canvas.drawPath(pathOf(flapPoly), shadow)
         }
 
-        // 3) The flat remainder of the turning page.
+        // 3) The turning page itself: a bitmap mesh warped through
+        // the cylindrical arc mapping, brightness baked per-vertex.
+        drawWarpedPage(canvas, front, frame)
+
+        // 4) The page's back where the sheet has rolled past
+        // vertical: paper colour, then the front's print mirrored
+        // through it, faded, registered to the wrapped tail.
+        drawBackOverlay(canvas, front, frame)
+
+        // 5) A wide, faint highlight on the flat page just ahead of
+        // the tangent line — the paper starting to bend up.
         val frontPoly = CurlGeometry.frontPolygon(w, h, line)
         if (frontPoly.size >= 3) {
             canvas.save()
             canvas.clipPath(pathOf(frontPoly))
-            canvas.drawBitmap(front, 0f, 0f, null)
-            // Highlight just ahead of the fold (the paper bending up).
-            val hx = line.mx - line.nx * dp(30f)
-            val hy = line.my - line.ny * dp(30f)
+            val hx = frame.fx - frame.nx * dp(46f)
+            val hy = frame.fy - frame.ny * dp(46f)
             val hi = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
-                    line.mx, line.my, hx, hy,
-                    intArrayOf(0x4DFFFFFF, 0x00FFFFFF),
+                    frame.fx, frame.fy, hx, hy,
+                    intArrayOf(0x38FFFFFF, 0x00FFFFFF),
                     floatArrayOf(0f, 1f),
                     Shader.TileMode.CLAMP,
                 )
@@ -334,53 +366,100 @@ class PageCurlView(context: Context) : View(context) {
             canvas.drawRect(0f, 0f, w, h, hi)
             canvas.restore()
         }
+    }
 
-        // 4) The flipped part: the page's back — paper colour first,
-        // then the front's print mirrored through it, faded; gradient
-        // shading sells the roll (bright at the fold, darker at the edge).
-        if (flapPoly.size >= 3) {
-            val reflected = flapPoly.map { CurlGeometry.reflect(line, it) }
-            val flapPath = pathOf(reflected)
-            canvas.save()
-            canvas.clipPath(flapPath)
-            fillPaint.color = backTint
-            fillPaint.alpha = 255
-            canvas.drawPath(flapPath, fillPaint)
-            val coef = CurlGeometry.reflectionCoefficients(line)
-            val m = Matrix()
-            m.setValues(
-                floatArrayOf(
-                    coef[0], coef[1], coef[2],
-                    coef[3], coef[4], coef[5],
-                    0f, 0f, 1f,
-                )
+    /** Warp [front] through the curl's arc mapping as a bitmap mesh. */
+    private fun drawWarpedPage(canvas: Canvas, front: Bitmap, frame: com.dannycom888.myreading.model.CurlFrame) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val cols = (w / dp(9f)).toInt().coerceIn(12, 44)
+        val rows = (h / dp(9f)).toInt().coerceIn(12, 76)
+        if (cols != meshCols || rows != meshRows) {
+            meshCols = cols
+            meshRows = rows
+            meshVerts = FloatArray((cols + 1) * (rows + 1) * 2)
+            meshColors = IntArray((cols + 1) * (rows + 1))
+        }
+        var vi = 0
+        var ci = 0
+        for (j in 0..rows) {
+            val y = h * j / rows
+            for (i in 0..cols) {
+                val x = w * i / cols
+                val p = CurlPoint(x, y)
+                val q = CurlGeometry.project(frame, p)
+                meshVerts[vi++] = q.x
+                meshVerts[vi++] = q.y
+                val g = (CurlGeometry.shade(frame, p) * 255f).toInt().coerceIn(0, 255)
+                meshColors[ci++] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+            }
+        }
+        canvas.drawBitmapMesh(front, cols, rows, meshVerts, 0, meshColors, 0, meshPaint)
+    }
+
+    /**
+     * Overlay for the part of the sheet whose arc position is past
+     * vertical (s > πR/2): the far half of the roll and the flat
+     * tail. Built strip by strip in sheet space, each strip warped
+     * by the same [CurlGeometry.project], so it registers with the
+     * mesh underneath (which it covers opaquely).
+     */
+    private fun drawBackOverlay(canvas: Canvas, front: Bitmap, frame: com.dannycom888.myreading.model.CurlFrame) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val halfArc = (PI * frame.radius).toFloat()
+        val sStart = halfArc / 2f
+        val sMax = CurlGeometry.maxSheetDistance(w, h, frame)
+        if (sMax <= sStart) return
+        val path = Path()
+        val strips = 12
+        for (k in 0 until strips) {
+            val s0 = sStart + (sMax - sStart) * k / strips
+            var s1 = sStart + (sMax - sStart) * (k + 1) / strips
+            // Overlap the next strip slightly so the union has no gaps.
+            s1 += (s1 - s0) * 0.3f
+            val poly = CurlGeometry.bandPolygon(w, h, frame, s0, s1)
+            if (poly.size >= 3) {
+                poly.map { CurlGeometry.project(frame, it) }.forEachIndexed { i, p ->
+                    if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+                }
+                path.close()
+            }
+        }
+        canvas.save()
+        canvas.clipPath(path)
+        fillPaint.color = backTint
+        fillPaint.alpha = 255
+        canvas.drawRect(0f, 0f, w, h, fillPaint)
+        val coef = CurlGeometry.backCoefficients(frame)
+        val m = Matrix()
+        m.setValues(
+            floatArrayOf(
+                coef[0], coef[1], coef[2],
+                coef[3], coef[4], coef[5],
+                0f, 0f, 1f,
             )
-            canvas.save()
-            canvas.concat(m)
-            val backPaint = Paint().apply { alpha = 96 }
-            canvas.drawBitmap(front, 0f, 0f, backPaint)
-            canvas.restore()
-            val shade = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = LinearGradient(
-                    line.mx, line.my, touchPt.x, touchPt.y,
-                    intArrayOf(0x59FFFFFF, 0x00FFFFFF, 0x1A000000, 0x4D000000),
-                    floatArrayOf(0f, 0.3f, 0.8f, 1f),
-                    Shader.TileMode.CLAMP,
-                )
-            }
-            canvas.drawPath(flapPath, shade)
-            canvas.restore()
+        )
+        canvas.save()
+        canvas.concat(m)
+        val backPaint = Paint().apply { alpha = 96 }
+        canvas.drawBitmap(front, 0f, 0f, backPaint)
+        canvas.restore()
+        // Gentle light-to-dark across the roll's far side and tail.
+        val gx0 = frame.fx + frame.nx * frame.radius
+        val gy0 = frame.fy + frame.ny * frame.radius
+        val gx1 = frame.fx - frame.nx * frame.radius
+        val gy1 = frame.fy - frame.ny * frame.radius
+        val shade = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                gx0, gy0, gx1, gy1,
+                intArrayOf(0x14FFFFFF, 0x00000000, 0x14000000),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
         }
-
-        // 5) A faint crease line along the fold.
-        val seg = CurlGeometry.foldSegment(w, h, line)
-        if (seg != null) {
-            val crease = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0x40000000
-                strokeWidth = dp(1.2f)
-            }
-            canvas.drawLine(seg.first.x, seg.first.y, seg.second.x, seg.second.y, crease)
-        }
+        canvas.drawRect(0f, 0f, w, h, shade)
+        canvas.restore()
     }
 
     private fun pathOf(poly: List<CurlPoint>): Path {

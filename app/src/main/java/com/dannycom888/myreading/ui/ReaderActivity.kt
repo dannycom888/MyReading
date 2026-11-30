@@ -230,7 +230,10 @@ class ReaderActivity : BaseActivity() {
                 error = getString(R.string.drm_protected)
             } catch (e: com.dannycom888.myreading.model.ComicUmdException) {
                 error = getString(R.string.comic_umd_unsupported)
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
+                // Not just Exception: an OutOfMemoryError on a huge or
+                // hostile book must land on the same controlled
+                // "load failed" path, never kill the process.
                 error = getString(R.string.load_fail)
             }
             runOnUiThread {

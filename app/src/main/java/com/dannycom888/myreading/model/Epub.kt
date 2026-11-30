@@ -1,6 +1,8 @@
 package com.dannycom888.myreading.model
 
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.Inflater
 import java.util.zip.ZipInputStream
 
 /** A parsed EPUB: ordered chapters with plain text, plus metadata. */
@@ -26,13 +28,13 @@ data class EpubBook(
 object EpubParser {
 
     fun parse(epubBytes: ByteArray): EpubBook {
-        val entries = unzip(epubBytes)
-        val container = entries["META-INF/container.xml"]?.let { String(it, Charsets.UTF_8) }
+        val entries = EntryReader(epubBytes)
+        val container = entries.read("META-INF/container.xml")?.let { String(it, Charsets.UTF_8) }
             ?: throw IllegalArgumentException("not an epub: no container.xml")
         val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""").find(container)?.groupValues?.get(1)
             ?: throw IllegalArgumentException("not an epub: no rootfile")
         val opfDir = opfPath.substringBeforeLast('/', "")
-        val opf = String(entries[opfPath] ?: throw IllegalArgumentException("opf missing"), Charsets.UTF_8)
+        val opf = String(entries.read(opfPath) ?: throw IllegalArgumentException("opf missing"), Charsets.UTF_8)
 
         val title = tagText(opf, "dc:title").ifBlank { "EPUB" }
         val author = tagText(opf, "dc:creator")
@@ -53,7 +55,7 @@ object EpubParser {
         val ncxTitles = HashMap<String, String>()
         val ncxHref = manifest.entries.firstOrNull { it.value.endsWith(".ncx") }?.value
         if (ncxHref != null) {
-            val ncxBytes = entries[join(opfDir, ncxHref)]
+            val ncxBytes = entries.read(join(opfDir, ncxHref))
             if (ncxBytes != null) {
                 val ncx = String(ncxBytes, Charsets.UTF_8)
                 for (m in Regex("""<navPoint[^>]*>(.*?)</navPoint>""", RegexOption.DOT_MATCHES_ALL).findAll(ncx)) {
@@ -78,7 +80,7 @@ object EpubParser {
                 it.value.lowercase().let { h -> h.contains("cover") && (h.endsWith(".jpg") || h.endsWith(".jpeg") || h.endsWith(".png")) }
             }?.value
         if (coverHref != null) {
-            coverBytes = entries[join(opfDir, coverHref.substringBefore('#'))]
+            coverBytes = entries.read(join(opfDir, coverHref.substringBefore('#')))
         }
 
         // Chapters from spine order.
@@ -87,7 +89,7 @@ object EpubParser {
         var chapterNo = 0
         for (id in spineIds) {
             val href = manifest[id] ?: continue
-            val raw = entries[join(opfDir, href)] ?: continue
+            val raw = entries.read(join(opfDir, href)) ?: continue
             val text = htmlToText(String(raw, Charsets.UTF_8)).trim()
             if (text.isBlank()) continue
             chapterNo++
@@ -106,12 +108,12 @@ object EpubParser {
     /** Author only (OPF dc:creator) — cheap path for the shelf placeholder. */
     fun extractAuthor(epubBytes: ByteArray): String? {
         return try {
-            val entries = unzip(epubBytes)
-            val container = entries["META-INF/container.xml"]
+            val entries = EntryReader(epubBytes)
+            val container = entries.read("META-INF/container.xml")
                 ?.let { String(it, Charsets.UTF_8) } ?: return null
             val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""")
                 .find(container)?.groupValues?.get(1) ?: return null
-            val opf = String(entries[opfPath] ?: return null, Charsets.UTF_8)
+            val opf = String(entries.read(opfPath) ?: return null, Charsets.UTF_8)
             tagText(opf, "dc:creator").trim().takeIf { it.isNotEmpty() }
         } catch (t: Throwable) {
             null
@@ -128,11 +130,11 @@ object EpubParser {
     }
 
     private fun extractCoverOrNull(epubBytes: ByteArray): ByteArray? {
-        val entries = unzip(epubBytes)
-        val container = entries["META-INF/container.xml"]?.let { String(it, Charsets.UTF_8) } ?: return null
+        val entries = EntryReader(epubBytes)
+        val container = entries.read("META-INF/container.xml")?.let { String(it, Charsets.UTF_8) } ?: return null
         val opfPath = Regex("""<rootfile[^>]*full-path="([^"]+)"""").find(container)?.groupValues?.get(1) ?: return null
         val opfDir = opfPath.substringBeforeLast('/', "")
-        val opf = String(entries[opfPath] ?: return null, Charsets.UTF_8)
+        val opf = String(entries.read(opfPath) ?: return null, Charsets.UTF_8)
         val manifest = HashMap<String, String>()
         for (m in Regex("""<item\s+[^>]*>""").findAll(opf)) {
             val id = attrVal(m.value, "id") ?: continue
@@ -146,7 +148,7 @@ object EpubParser {
             ?: manifest.entries.firstOrNull {
                 it.value.lowercase().let { h -> h.contains("cover") && (h.endsWith(".jpg") || h.endsWith(".jpeg") || h.endsWith(".png")) }
             }?.value
-        return coverHref?.let { entries[join(opfDir, it.substringBefore('#'))] }
+        return coverHref?.let { entries.read(join(opfDir, it.substringBefore('#'))) }
     }
 
     private fun defaultChapterName(text: String, no: Int): String {
@@ -245,5 +247,170 @@ object EpubParser {
             // Corrupt zip: return what was read (possibly empty).
         }
         return out
+    }
+
+    // ------------------------------------------------- selective reading
+
+    /**
+     * On-demand entry access for [parse] / [extractCover] /
+     * [extractAuthor]. When the archive has a usable ZIP central
+     * directory (every well-formed EPUB does), entries are inflated
+     * ONLY when actually read — an image-heavy book's 100+ MB of
+     * pictures are never inflated or retained at open; the parser
+     * asks for container.xml, the OPF, the NCX, the spine documents
+     * and the single cover entry, nothing else. Without a usable
+     * central directory (truncated / exotic archives) it falls back
+     * to the legacy whole-archive [unzip] map, preserving the old
+     * partial-read behaviour for corrupt files.
+     */
+    private class EntryReader(private val bytes: ByteArray) {
+        private val directory: Map<String, CdEntry>? = readCentralDirectory(bytes)
+        private val legacy: Map<String, ByteArray>? =
+            if (directory == null) unzip(bytes) else null
+        private val cache = HashMap<String, ByteArray?>()
+        private var retainedBytes = 0L
+
+        fun read(name: String): ByteArray? {
+            legacy?.let { return it[name] }
+            if (cache.containsKey(name)) return cache[name]
+            val info = directory?.get(name)
+            var data = info?.let { inflateEntry(bytes, it) }
+            if (data != null) {
+                if (retainedBytes + data.size > MAX_TOTAL_BYTES) {
+                    data = null
+                } else {
+                    retainedBytes += data.size
+                }
+            }
+            cache[name] = data
+            return data
+        }
+    }
+
+    private class CdEntry(
+        val method: Int,
+        val compressedSize: Long,
+        val uncompressedSize: Long,
+        val localHeaderOffset: Long,
+        val encrypted: Boolean,
+    )
+
+    private fun u16(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
+
+    private fun u32(b: ByteArray, off: Int): Long =
+        u16(b, off).toLong() or (u16(b, off + 2).toLong() shl 16)
+
+    /**
+     * Parse the ZIP central directory into name -> entry info, or
+     * null when there is none we trust (no EOCD, ZIP64 sentinels,
+     * multi-disk, out-of-bounds fields) — the caller then falls back
+     * to streaming. Pure offset bookkeeping: no entry data is read.
+     */
+    private fun readCentralDirectory(bytes: ByteArray): Map<String, CdEntry>? {
+        if (bytes.size < 22) return null
+        // Locate the End Of Central Directory record (signature
+        // PK\x05\x06), allowing for a trailing zip comment.
+        var eocd = -1
+        val floor = maxOf(0, bytes.size - 22 - 65535)
+        var i = bytes.size - 22
+        while (i >= floor) {
+            if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4B.toByte() &&
+                bytes[i + 2] == 0x05.toByte() && bytes[i + 3] == 0x06.toByte() &&
+                i + 22 + u16(bytes, i + 20) == bytes.size
+            ) {
+                eocd = i
+                break
+            }
+            i--
+        }
+        if (eocd < 0) return null
+        if (u16(bytes, eocd + 4) != 0 || u16(bytes, eocd + 6) != 0) return null // multi-disk
+        val count = u16(bytes, eocd + 10)
+        val cdSize = u32(bytes, eocd + 12)
+        val cdOffset = u32(bytes, eocd + 16)
+        if (count == 0xFFFF || cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) {
+            return null // ZIP64: let the streaming path handle it
+        }
+        if (cdOffset + cdSize > bytes.size) return null
+        val out = LinkedHashMap<String, CdEntry>()
+        var p = cdOffset.toInt()
+        val end = p + cdSize.toInt()
+        while (p + 46 <= end) {
+            if (u32(bytes, p) != 0x02014b50L) return null
+            val flags = u16(bytes, p + 8)
+            val comp = u32(bytes, p + 20)
+            val uncomp = u32(bytes, p + 24)
+            val nameLen = u16(bytes, p + 28)
+            val extraLen = u16(bytes, p + 30)
+            val commentLen = u16(bytes, p + 32)
+            val lho = u32(bytes, p + 42)
+            if (comp == 0xFFFFFFFFL || uncomp == 0xFFFFFFFFL || lho == 0xFFFFFFFFL) {
+                return null // ZIP64 entry: streaming fallback
+            }
+            if (p + 46 + nameLen > end) return null
+            val name = String(bytes, p + 46, nameLen, Charsets.UTF_8)
+            out[name] = CdEntry(
+                method = u16(bytes, p + 10),
+                compressedSize = comp,
+                uncompressedSize = uncomp,
+                localHeaderOffset = lho,
+                encrypted = flags and 0x1 != 0,
+            )
+            p += 46 + nameLen + extraLen + commentLen
+        }
+        return out
+    }
+
+    /**
+     * Inflate (or copy, for STORED) exactly one entry, located via
+     * its local header. Null on anything unexpected — callers treat
+     * that as "entry missing", the same as the legacy map.
+     */
+    private fun inflateEntry(bytes: ByteArray, e: CdEntry): ByteArray? {
+        if (e.encrypted) return null
+        if (e.uncompressedSize < 0 || e.uncompressedSize > MAX_ENTRY_BYTES) return null
+        val lho = e.localHeaderOffset
+        if (lho < 0 || lho + 30 > bytes.size) return null
+        val o = lho.toInt()
+        if (u32(bytes, o) != 0x04034b50L) return null
+        val start = o + 30 + u16(bytes, o + 26) + u16(bytes, o + 28)
+        val comp = e.compressedSize
+        if (comp < 0 || start < 0 || start + comp > bytes.size) return null
+        val compLen = comp.toInt()
+        return try {
+            when (e.method) {
+                0 -> bytes.copyOfRange(start, start + compLen)
+                8 -> {
+                    val inflater = Inflater(true)
+                    try {
+                        inflater.setInput(bytes, start, compLen)
+                        val out = ByteArrayOutputStream(
+                            minOf(e.uncompressedSize, 1 shl 20).toInt().coerceAtLeast(32)
+                        )
+                        val buf = ByteArray(64 * 1024)
+                        var stalls = 0
+                        while (!inflater.finished()) {
+                            val n = inflater.inflate(buf)
+                            if (n > 0) {
+                                stalls = 0
+                                out.write(buf, 0, n)
+                                if (out.size() > MAX_ENTRY_BYTES) return null
+                            } else if (inflater.needsInput() || inflater.needsDictionary()) {
+                                break
+                            } else if (++stalls > 3) {
+                                break
+                            }
+                        }
+                        out.toByteArray()
+                    } finally {
+                        inflater.end()
+                    }
+                }
+                else -> null
+            }
+        } catch (t: Throwable) {
+            null
+        }
     }
 }
