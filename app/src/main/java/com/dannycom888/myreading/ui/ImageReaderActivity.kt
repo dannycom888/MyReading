@@ -1181,12 +1181,19 @@ class ImageReaderActivity : BaseActivity() {
             targetW: Int,
         ): Bitmap? {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            val probed = try {
+            try {
                 open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
             } catch (t: Throwable) {
-                null
+                return null
             }
-            if (probed == null || bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            // With inJustDecodeBounds=true, decodeStream returns null BY
+            // DESIGN even on success — only the Options out* fields are
+            // set. Judge the bounds pass by the dims alone (as
+            // [decodeSampled] and Covers do). Checking the return value
+            // here made every folder page "undecodable" (v1.0.18 fix;
+            // the v1.0.17 device log showed the failure at exactly the
+            // bounds pass's 1024 bytes).
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = ImageBooks.sampleForWidth(bounds.outWidth, bounds.outHeight, targetW)
             }
