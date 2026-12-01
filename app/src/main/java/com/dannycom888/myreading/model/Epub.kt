@@ -255,16 +255,41 @@ object EpubParser {
         val entryNames = entries.names()
         val imagePages = ArrayList<String>()
         var realTextChars = 0
+        // Link bookkeeping (v1.0.20): one record per readable spine
+        // document, in spine order — its archive path, the chapter
+        // it became (-1 when it produced none), its raw (href)
+        // links and its fragment-id offsets, both in trimmed
+        // document-text coordinates. Resolution to chapter indices
+        // happens after the walk, when every chapter exists.
+        val docPaths = ArrayList<String>()
+        val docChapterIdx = ArrayList<Int>()
+        val docRawLinks = ArrayList<List<RawLink>>()
+        val docIds = ArrayList<Map<String, Int>>()
+        val chapterDocPos = ArrayList<Int>()
+        fun recordDoc(chapterIdx: Int, links: List<RawLink>, ids: Map<String, Int>) {
+            docChapterIdx.add(chapterIdx)
+            docRawLinks.add(links)
+            docIds.add(ids)
+        }
         for (id in spineIds) {
             val href = manifest[id] ?: continue
             val docPath = join(opfDir, href)
-            val raw = entries.read(docPath) ?: continue
+            docPaths.add(docPath)
+            val raw = entries.read(docPath)
+            if (raw == null) {
+                recordDoc(-1, emptyList(), emptyMap())
+                continue
+            }
             val html = String(raw, Charsets.UTF_8)
-            val text = htmlToText(html).trim()
+            val conv = htmlToTextWithLinks(html)
+            val text = conv.text.trim()
             realTextChars += text.length
             imagePages.addAll(imageEntriesOf(html, docPath, entryNames))
             val imageOnly = text.isBlank() && IMAGE_TAG.containsMatchIn(html)
-            if (text.isBlank() && !imageOnly) continue
+            if (text.isBlank() && !imageOnly) {
+                recordDoc(-1, emptyList(), emptyMap())
+                continue
+            }
             chapterNo++
             val body = if (imageOnly) {
                 imageNo++
@@ -278,13 +303,104 @@ object EpubParser {
             sb.append(body)
             val name = ncxTitles[href] ?: ncxTitles[href.substringAfterLast('/')]
                 ?: if (imageOnly) "图片页 $imageNo" else defaultChapterName(html, text, chapterNo, title)
+            chapterDocPos.add(docPaths.size - 1)
             chapters.add(Chapter(name, realStart, sb.length))
+            if (imageOnly) {
+                // The placeholder body is our text, not the
+                // document's: its link/id coordinates do not apply.
+                recordDoc(chapters.size - 1, emptyList(), emptyMap())
+            } else {
+                // Shift the captured ranges from untrimmed into
+                // trimmed document coordinates (the chapter body).
+                val lead = conv.text.takeWhile { it.isWhitespace() }.length
+                val shiftedLinks = conv.links.mapNotNull { l ->
+                    val s = (l.start - lead).coerceAtLeast(0)
+                    val e = (l.end - lead).coerceAtMost(text.length)
+                    if (e > s) RawLink(s, e, l.href) else null
+                }
+                val shiftedIds = conv.ids.mapValues { (_, off) ->
+                    (off - lead).coerceIn(0, text.length)
+                }
+                recordDoc(chapters.size - 1, shiftedLinks, shiftedIds)
+            }
         }
         if (chapters.isEmpty()) throw IllegalArgumentException("epub has no readable text")
+        // Resolve every chapter's raw links now that all chapters
+        // (and all documents' id tables) are known.
+        val linked = resolveChapterLinks(
+            chapters, chapterDocPos, docPaths, docChapterIdx, docRawLinks, docIds,
+        )
         return SpineWalk(
-            EpubBook(title, author, chapters, sb.toString(), coverBytes),
+            EpubBook(title, author, linked, sb.toString(), coverBytes),
             imagePages, realTextChars,
         )
+    }
+
+    /**
+     * Turn each chapter's raw href links into [TextLink]s
+     * (v1.0.20). Resolution rules: the href's path part is resolved
+     * against the linking document's directory to an archive path
+     * and thence to the chapter that document became; a target
+     * document that produced no chapter of its own (blank, image
+     * placeholder aside) lands on the NEXT chapter in spine order;
+     * a #fragment resolves through the target document's id table
+     * (chapter-local offset, chapter start when unknown). External
+     * hrefs (any scheme, protocol-relative) and hrefs pointing
+     * outside the spine are dropped — internal navigation only.
+     */
+    private fun resolveChapterLinks(
+        chapters: List<Chapter>,
+        chapterDocPos: List<Int>,
+        docPaths: List<String>,
+        docChapterIdx: List<Int>,
+        docRawLinks: List<List<RawLink>>,
+        docIds: List<Map<String, Int>>,
+    ): List<Chapter> {
+        val pathToPos = HashMap<String, Int>()
+        docPaths.forEachIndexed { pos, path -> if (path !in pathToPos) pathToPos[path] = pos }
+        fun nextChapterAfter(pos: Int): Int? {
+            for (p in pos + 1 until docChapterIdx.size) {
+                if (docChapterIdx[p] >= 0) return docChapterIdx[p]
+            }
+            return null
+        }
+        return chapters.mapIndexed { ci, chapter ->
+            val fromPos = chapterDocPos[ci]
+            val rawLinks = docRawLinks[fromPos]
+            if (rawLinks.isEmpty()) return@mapIndexed chapter
+            val fromDir = docPaths[fromPos].substringBeforeLast('/', "")
+            val resolved = ArrayList<TextLink>()
+            for (raw in rawLinks) {
+                val href = raw.href.trim()
+                if (href.isEmpty() || href.startsWith("//") ||
+                    SCHEME_REGEX.containsMatchIn(href)
+                ) {
+                    continue
+                }
+                val hash = href.indexOf('#')
+                val pathPart = if (hash >= 0) href.substring(0, hash) else href
+                val frag = if (hash >= 0) href.substring(hash + 1) else ""
+                val targetPath = if (pathPart.isBlank()) {
+                    docPaths[fromPos]
+                } else {
+                    join(fromDir, percentDecode(pathPart))
+                }
+                val targetPos = pathToPos[targetPath] ?: continue
+                val ownChapter = docChapterIdx[targetPos]
+                val targetChapter = if (ownChapter >= 0) {
+                    ownChapter
+                } else {
+                    nextChapterAfter(targetPos) ?: continue
+                }
+                val targetOffset = if (frag.isNotBlank() && ownChapter >= 0) {
+                    docIds[targetPos][percentDecode(frag)] ?: 0
+                } else {
+                    0
+                }
+                resolved.add(TextLink(raw.start, raw.end, targetChapter, targetOffset))
+            }
+            if (resolved.isEmpty()) chapter else chapter.copy(links = resolved)
+        }
     }
 
     /**
@@ -466,6 +582,256 @@ object EpubParser {
         s = s.replace(MULTI_NL_REGEX, "\n\n")
         return s
     }
+
+    /** An unresolved link captured from one HTML document: char range + raw href. */
+    data class RawLink(val start: Int, val end: Int, val href: String)
+
+    /** [htmlToTextWithLinks] output: the text plus what the conversion saw. */
+    class HtmlConversion(
+        val text: String,
+        /** Link ranges in [text] coordinates, document order. */
+        val links: List<RawLink>,
+        /** Fragment id -> char offset in [text] where that element's content begins. */
+        val ids: Map<String, Int>,
+    )
+
+    /**
+     * [htmlToText] plus link capture (v1.0.20): the ranges of every
+     * <a href> element's text and the position of every element id,
+     * in the coordinates of the SAME output text. The text itself
+     * is produced by the plain pipeline and returned verbatim —
+     * capture is metadata only, so every existing byte-identity
+     * regression keeps holding by construction.
+     *
+     * Method: a second pass over the HTML with zero-width sentinel
+     * markers injected at anchor boundaries and id-bearing tags,
+     * run through the identical pipeline. Sentinels are
+     * private-use chars (never whitespace), so the only divergence
+     * the marked pass can introduce is whitespace-run LENGTHS where
+     * a sentinel split a run; a run-wise alignment of the stripped
+     * marked output against the plain output maps every marker
+     * position exactly, and if the two disagree on anything else
+     * the capture for this document is dropped (text unaffected).
+     */
+    fun htmlToTextWithLinks(html: String): HtmlConversion {
+        val plain = htmlToText(html)
+        // Scan the tag stream once: collect hrefs and ids, and
+        // remember where each sentinel belongs.
+        val hrefs = ArrayList<String>()
+        val idNames = ArrayList<String>()
+        val marked = StringBuilder(html.length + 64)
+        val openAnchors = ArrayDeque<Int>()
+        var cursor = 0
+        for (m in ANY_TAG_REGEX.findAll(html)) {
+            marked.append(html, cursor, m.range.first)
+            cursor = m.range.last + 1
+            val tag = m.value
+            when {
+                tag.startsWith("</") -> {
+                    if (tagNameOf(tag).equals("a", ignoreCase = true) &&
+                        openAnchors.isNotEmpty()
+                    ) {
+                        marked.append(linkSentinel(SENT_END, openAnchors.removeLast()))
+                    }
+                    marked.append(tag)
+                }
+                tag.startsWith("<!") || tag.startsWith("<?") -> marked.append(tag)
+                else -> {
+                    val name = tagNameOf(tag)
+                    val idAttr = attrOf(tag, "id")
+                    val anchorName = if (name.equals("a", ignoreCase = true)) {
+                        attrOf(tag, "name")
+                    } else {
+                        null
+                    }
+                    val fragId = idAttr ?: anchorName
+                    if (!fragId.isNullOrBlank()) {
+                        marked.append(linkSentinel(SENT_ID, idNames.size))
+                        idNames.add(fragId)
+                    }
+                    marked.append(tag)
+                    if (name.equals("a", ignoreCase = true) &&
+                        !tag.endsWith("/>")
+                    ) {
+                        val href = attrOf(tag, "href")
+                        if (href != null) {
+                            marked.append(linkSentinel(SENT_START, hrefs.size))
+                            hrefs.add(href)
+                            openAnchors.addLast(hrefs.size - 1)
+                        }
+                    }
+                }
+            }
+        }
+        marked.append(html, cursor, html.length)
+        if (hrefs.isEmpty() && idNames.isEmpty()) {
+            return HtmlConversion(plain, emptyList(), emptyMap())
+        }
+        val markedText = htmlToText(marked.toString())
+        // Extract the sentinels: events in stripped-text coordinates.
+        val stripped = StringBuilder(markedText.length)
+        val starts = HashMap<Int, Int>()
+        val ends = HashMap<Int, Int>()
+        val idPos = HashMap<Int, Int>()
+        var i = 0
+        while (i < markedText.length) {
+            val c = markedText[i]
+            if ((c == SENT_START || c == SENT_END || c == SENT_ID) &&
+                i + 1 < markedText.length
+            ) {
+                var j = i + 1
+                var idx = 0
+                var digits = 0
+                while (j < markedText.length && markedText[j] in '0'..'9') {
+                    idx = idx * 10 + (markedText[j] - '0')
+                    j++
+                    digits++
+                }
+                if (digits > 0 && j < markedText.length && markedText[j] == SENT_TAIL) {
+                    val pos = stripped.length
+                    when (c) {
+                        SENT_START -> if (idx in hrefs.indices) starts[idx] = pos
+                        SENT_END -> if (idx in hrefs.indices) ends[idx] = pos
+                        else -> if (idx in idNames.indices) idPos[idx] = pos
+                    }
+                    i = j + 1
+                    continue
+                }
+            }
+            stripped.append(c)
+            i++
+        }
+        val map = alignOffsets(stripped.toString(), plain)
+        if (map == null || map.any { it < 0 }) {
+            return HtmlConversion(plain, emptyList(), emptyMap())
+        }
+        val links = ArrayList<RawLink>()
+        for ((idx, spos) in starts) {
+            val epos = ends[idx] ?: continue
+            var s = map[spos]
+            var e = map[epos]
+            // Tighten to the visible text: no underlined edge spaces.
+            while (s < e && plain[s].isWhitespace()) s++
+            while (e > s && plain[e - 1].isWhitespace()) e--
+            if (e > s) links.add(RawLink(s, e, hrefs[idx]))
+        }
+        links.sortBy { it.start }
+        val ids = LinkedHashMap<String, Int>()
+        for ((idx, pos) in idPos) {
+            val name = idNames[idx]
+            if (name in ids) continue // first carrier wins
+            var off = map[pos]
+            while (off < plain.length && plain[off].isWhitespace()) off++
+            ids[name] = off
+        }
+        return HtmlConversion(plain, links, ids)
+    }
+
+    /** Sentinel: kind char + decimal index + tail char (all non-whitespace). */
+    private fun linkSentinel(kind: Char, idx: Int): String = "$kind$idx$SENT_TAIL"
+
+    private const val SENT_START = '\uE000'
+    private const val SENT_END = '\uE002'
+    private const val SENT_ID = '\uE003'
+    private const val SENT_TAIL = '\uE001'
+
+    /** Tag name of a `<name …>`, `</name>` or `<name/>` spelling. */
+    private fun tagNameOf(tag: String): String =
+        TAG_NAME_REGEX.find(tag)?.groupValues?.get(1).orEmpty()
+
+    /** Attribute value (double- or single-quoted) inside one tag, or null. */
+    private fun attrOf(tag: String, name: String): String? {
+        val m = ATTR_REGEX_CACHE.getOrPut(name) {
+            Regex("""\b$name\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+        }.find(tag) ?: return null
+        return m.groupValues[1].ifEmpty { m.groupValues[2] }
+    }
+
+    /**
+     * Offset map from [stripped] (the marked pass minus its
+     * sentinels) to [plain] (the plain pass), or null when the two
+     * disagree beyond whitespace-run lengths. Both texts are the
+     * same pipeline over the same HTML, so non-whitespace runs must
+     * match char for char and whitespace runs correspond one to
+     * one; positions inside a whitespace run map into the matching
+     * run (clamped), positions elsewhere map exactly.
+     */
+    private fun alignOffsets(stripped: String, plain: String): IntArray? {
+        val map = IntArray(stripped.length + 1) { -1 }
+        var i = 0
+        var j = 0
+        while (i < stripped.length || j < plain.length) {
+            val iWs = i
+            while (i < stripped.length && stripped[i].isWhitespace()) i++
+            val jWs = j
+            while (j < plain.length && plain[j].isWhitespace()) j++
+            val a = i - iWs
+            val b = j - jWs
+            if ((a == 0) != (b == 0)) return null
+            for (k in 0..a) {
+                map[iWs + k] = if (k >= a) jWs + b else jWs + minOf(k, b)
+            }
+            val iStart = i
+            val jStart = j
+            while (i < stripped.length && !stripped[i].isWhitespace() &&
+                j < plain.length && !plain[j].isWhitespace()
+            ) {
+                if (stripped[i] != plain[j]) return null
+                map[i] = j
+                i++
+                j++
+            }
+            // A non-whitespace run must end on both sides together.
+            if ((i < stripped.length && !stripped[i].isWhitespace()) ||
+                (j < plain.length && !plain[j].isWhitespace())
+            ) {
+                return null
+            }
+            if (i == iStart && j == jStart && a == 0 && b == 0) return null // no progress
+            map[i] = j
+        }
+        map[stripped.length] = plain.length
+        return map
+    }
+
+    /** Percent-decode an href path or fragment (%XX as UTF-8 bytes). */
+    private fun percentDecode(s: String): String {
+        if ('%' !in s) return s
+        val bytes = ByteArrayOutputStream()
+        val run = StringBuilder()
+        fun flush() {
+            if (run.isNotEmpty()) {
+                bytes.write(run.toString().toByteArray(Charsets.UTF_8))
+                run.setLength(0)
+            }
+        }
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            val v = if (c == '%' && i + 2 < s.length) {
+                s.substring(i + 1, i + 3).toIntOrNull(16)
+            } else {
+                null
+            }
+            if (v != null) {
+                flush()
+                bytes.write(v)
+                i += 3
+            } else {
+                run.append(c)
+                i++
+            }
+        }
+        flush()
+        return String(bytes.toByteArray(), Charsets.UTF_8)
+    }
+
+    /** An href scheme (`https:`, `mailto:`, `kindle:`…) — an external target. */
+    private val SCHEME_REGEX = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
+
+    private val TAG_NAME_REGEX = Regex("""^</?\s*([A-Za-z][\w:.-]*)""")
+
+    private val ATTR_REGEX_CACHE = HashMap<String, Regex>()
 
     fun stripTags(s: String): String = unescape(ANY_TAG_REGEX.replace(s, ""))
 

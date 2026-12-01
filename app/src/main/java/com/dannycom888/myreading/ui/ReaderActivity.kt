@@ -16,6 +16,10 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.Selection
 import android.text.Spannable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.ActionMode
 import android.view.Gravity
@@ -53,6 +57,7 @@ import com.dannycom888.myreading.model.Paginator
 import com.dannycom888.myreading.model.ReadingLayout
 import com.dannycom888.myreading.model.ScrollMath
 import com.dannycom888.myreading.model.TextCodec
+import com.dannycom888.myreading.model.TextLink
 import com.dannycom888.myreading.model.TranslateLogic
 import com.dannycom888.myreading.model.TranslateOutcome
 import com.dannycom888.myreading.model.TtsVoiceFilter
@@ -170,6 +175,45 @@ class ReaderActivity : BaseActivity() {
         "night" -> ThemeColors(Color.BLACK, 0xFFB0B0B0.toInt())
         // Default: pale-yellow aged book paper （淡黄色旧书）, light — not tan.
         else -> ThemeColors(0xFFF6F0DB.toInt(), 0xFF3B2F2F.toInt())
+    }
+
+    /**
+     * Colour of tappable link text (v1.0.20): a book blue that
+     * stays legible on the paper themes, lifted on the night theme.
+     */
+    private fun linkColor(): Int =
+        if (store.settings.theme == "night") 0xFF64B5F6.toInt() else 0xFF1565C0.toInt()
+
+    /**
+     * The chapter-local slice [startLocal, endLocal) of chapter
+     * [chIdx] as display text, with any internal-link ranges in it
+     * styled (link colour + underline) so the reader can see what
+     * is tappable (v1.0.20). Plain [String] when the chapter has no
+     * links — the common case pays nothing. Styling spans only:
+     * taps are resolved by the touch handlers, never by the spans,
+     * so selection and the curl machinery see ordinary text.
+     */
+    private fun styledText(chIdx: Int, startLocal: Int, endLocal: Int): CharSequence {
+        val c = chapters[chIdx]
+        val slice = fullText.substring(c.start + startLocal, c.start + endLocal)
+        if (c.links.isEmpty()) return slice
+        val sp = SpannableString(slice)
+        val color = linkColor()
+        for (l in c.links) {
+            val s = maxOf(l.start, startLocal) - startLocal
+            val e = minOf(l.end, endLocal) - startLocal
+            if (e > s) {
+                sp.setSpan(
+                    ForegroundColorSpan(color), s, e,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                sp.setSpan(
+                    UnderlineSpan(), s, e,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+        }
+        return sp
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -546,7 +590,7 @@ class ReaderActivity : BaseActivity() {
         if (!loaded || chIdx !in chapters.indices) return
         chapter = chIdx
         clearScrollSelection()
-        scrollText.text = chapterText()
+        scrollText.text = styledText(chIdx, 0, chapters[chIdx].end - chapters[chIdx].start)
         scrollLineStarts = IntArray(0)
         scrollLineTops = IntArray(0)
         scrollView.scrollTo(0, 0)
@@ -639,7 +683,10 @@ class ReaderActivity : BaseActivity() {
                 if (!hasScrollSelection() &&
                     kotlin.math.abs(dx) < dp(12) && kotlin.math.abs(dy) < dp(12) && dt < 400
                 ) {
-                    toggleMenu()
+                    // A clean tap on a link follows it (v1.0.20);
+                    // anywhere else the tap toggles the menu.
+                    val link = linkAt(scrollLocalOffsetAt(ev.x, ev.y))
+                    if (link != null) followLink(link) else toggleMenu()
                 }
             }
         }
@@ -1103,7 +1150,8 @@ class ReaderActivity : BaseActivity() {
         page = page.coerceIn(0, starts.size - 1)
         val startLocal = starts[page]
         val endLocal = if (page + 1 < starts.size) starts[page + 1] else chapterLength()
-        pageView.text = chapterText().substring(
+        pageView.text = styledText(
+            chapter,
             startLocal.coerceIn(0, chapterLength()),
             endLocal.coerceIn(startLocal, chapterLength())
         )
@@ -1146,6 +1194,50 @@ class ReaderActivity : BaseActivity() {
     private var downY = 0f
     private var downTime = 0L
 
+    // ------------------------------------------------- internal links (v1.0.20)
+
+    /**
+     * Chapter-local char offset at page-view point (x, y) — the
+     * same layout mapping the long-press word pick uses, rebased
+     * from page-local to chapter-local through the page table.
+     * The page view shows the current page in every page layout
+     * (under the curl overlay too: the two layers share one frame),
+     * so one mapping serves plain page mode and curl mode alike.
+     * -1 when there is no layout to map through.
+     */
+    private fun pageLocalOffsetAt(x: Float, y: Float): Int {
+        val layout = pageView.layout ?: return -1
+        if (pageView.text.isNullOrEmpty()) return -1
+        val lx = x - pageView.totalPaddingLeft + pageView.scrollX
+        val ly = (y - pageView.totalPaddingTop + pageView.scrollY).coerceAtLeast(0f)
+        val line = layout.getLineForVertical(ly.toInt())
+        val inPage = layout.getOffsetForHorizontal(line, lx)
+        val starts = pageStarts(chapter)
+        val pageStart = starts.getOrElse(page) { 0 }
+        return (pageStart + inPage).coerceIn(0, chapterLength())
+    }
+
+    /** Chapter-local char offset at scroll-text point (x, y), or -1. */
+    private fun scrollLocalOffsetAt(x: Float, y: Float): Int {
+        val layout = scrollText.layout ?: return -1
+        if (scrollText.text.isNullOrEmpty()) return -1
+        val lx = x - scrollText.totalPaddingLeft
+        val ly = (y - scrollText.totalPaddingTop).coerceAtLeast(0f)
+        val line = layout.getLineForVertical(ly.toInt())
+        return layout.getOffsetForHorizontal(line, lx)
+            .coerceIn(0, chapterLength())
+    }
+
+    /** The current chapter's link at chapter-local [local], if any. */
+    private fun linkAt(local: Int): TextLink? =
+        if (local < 0) null else chapters.getOrNull(chapter)?.linkAt(local)
+
+    /** Follow a tapped link: stop speech, land on its target. */
+    private fun followLink(link: TextLink) {
+        stopTts()
+        displayChapter(link.targetChapter, link.targetOffset)
+    }
+
     private fun onPageTouch(ev: MotionEvent): Boolean {
         when (ev.action) {
             MotionEvent.ACTION_DOWN -> {
@@ -1179,11 +1271,18 @@ class ReaderActivity : BaseActivity() {
                 if (swipe) {
                     if (dx < 0) turnPage(1) else turnPage(-1)
                 } else if (kotlin.math.abs(dx) < dp(12) && kotlin.math.abs(dy) < dp(12) && dt < 400) {
-                    val w = pageView.width
-                    when {
-                        ev.x < w / 3 -> turnPage(-1)
-                        ev.x > w * 2 / 3 -> turnPage(1)
-                        else -> toggleMenu()
+                    // A clean tap on a link follows it (v1.0.20);
+                    // anywhere else the classic zones apply.
+                    val link = linkAt(pageLocalOffsetAt(ev.x, ev.y))
+                    if (link != null) {
+                        followLink(link)
+                    } else {
+                        val w = pageView.width
+                        when {
+                            ev.x < w / 3 -> turnPage(-1)
+                            ev.x > w * 2 / 3 -> turnPage(1)
+                            else -> toggleMenu()
+                        }
                     }
                 }
                 return true
@@ -1508,6 +1607,20 @@ class ReaderActivity : BaseActivity() {
 
         override fun onCenterTap() = toggleMenu()
 
+        /**
+         * Clean curl tap (v1.0.20): the point is in the shared
+         * page frame, so the page view's layout maps it to a char
+         * offset exactly as in plain page mode. A hit on a link
+         * takes the tap over — no turn, no menu; anything else
+         * falls through to the classic zones.
+         */
+        override fun onTap(x: Float, y: Float): Boolean {
+            if (!loaded || chapters.isEmpty()) return false
+            val link = linkAt(pageLocalOffsetAt(x, y)) ?: return false
+            followLink(link)
+            return true
+        }
+
         override fun onLongPressSelect(x: Float, y: Float) = enterSelectionMode(x, y)
     }
 
@@ -1529,7 +1642,7 @@ class ReaderActivity : BaseActivity() {
             if (pgIdx !in starts.indices) return null
             val startLocal = starts[pgIdx]
             val endLocal = if (pgIdx + 1 < starts.size) starts[pgIdx + 1] else text.length
-            val pageText = text.substring(startLocal, endLocal)
+            val pageText = styledText(chIdx, startLocal, endLocal)
 
             val tv = TextView(this)
             tv.typeface = pageView.typeface

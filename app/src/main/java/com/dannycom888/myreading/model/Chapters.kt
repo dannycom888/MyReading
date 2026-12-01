@@ -1,7 +1,34 @@
 package com.dannycom888.myreading.model
 
-/** One chapter: a title plus its [start, end) char range in the book text. */
-data class Chapter(val title: String, val start: Int, val end: Int)
+/**
+ * One tappable internal link inside a chapter's text (v1.0.20):
+ * the chapter-local char range [start, end) of the link text, and
+ * where it lands — a chapter index plus the chapter-local char
+ * offset inside that chapter (0 = the chapter's start; a resolved
+ * #fragment points at the element carrying the id).
+ */
+data class TextLink(
+    val start: Int,
+    val end: Int,
+    val targetChapter: Int,
+    val targetOffset: Int,
+)
+
+/**
+ * One chapter: a title plus its [start, end) char range in the
+ * book text, and any internal links the source document carried
+ * (EPUB only so far; every other format leaves it empty).
+ */
+data class Chapter(
+    val title: String,
+    val start: Int,
+    val end: Int,
+    val links: List<TextLink> = emptyList(),
+) {
+    /** The link whose text range contains chapter-local [offset], if any. */
+    fun linkAt(offset: Int): TextLink? =
+        links.firstOrNull { offset >= it.start && offset < it.end }
+}
 
 /**
  * TXT chapter splitting. A chapter heading is a whole line starting with
