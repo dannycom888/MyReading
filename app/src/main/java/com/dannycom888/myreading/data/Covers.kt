@@ -546,18 +546,20 @@ object Covers {
                 try {
                     // Cover = the folder's first image in natural
                     // filename order (same order the reader uses).
-                    // v1.0.15: the child list comes from
-                    // ImagePageCache when present; a miss lists via
-                    // TreeDocs.listImageChildren (scanner directory
-                    // URIs are tree-form — fromTreeUri, never
-                    // fromSingleUri; v1.0.14 fix, see TreeDocs) and
-                    // stores the list for the reader and later covers.
+                    // The child list comes from ImagePageCache when
+                    // present (primed by the scanner itself since
+                    // v1.0.16); a miss enumerates live via
+                    // TreeDocs.listImageChildren (DocumentsContract
+                    // with both ids parsed from the stored URI —
+                    // the DocumentFile round trip broke in
+                    // v1.0.13–15, see TreeDocs) and stores the list
+                    // for the reader and later covers.
                     val pageCache = ImagePageCache(context.filesDir)
                     val firstUri = pageCache
                         .folderChildren(book.uriString, book.size, book.lastModified)
                         ?.firstOrNull()
                         ?: TreeDocs.listImageChildren(context, uri)
-                            .map { it.uri.toString() }
+                            .map { it.toString() }
                             .also {
                                 pageCache.putFolderChildren(
                                     book.uriString, book.size, book.lastModified, it

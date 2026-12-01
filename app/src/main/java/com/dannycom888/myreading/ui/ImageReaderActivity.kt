@@ -161,13 +161,12 @@ class ImageReaderActivity : BaseActivity() {
     /**
      * Folder of images: the directory's image files in natural
      * order, handed in as child URIs — from the persisted page
-     * table when it has them (v1.0.15), else from a fresh listing
-     * via TreeDocs.listImageChildren (scanner directory URIs are
-     * tree-form — fromTreeUri, never fromSingleUri; the v1.0.13
-     * fromSingleUri handle's listFiles() threw by design and every
-     * folder-of-images book failed to open). Pages decode straight
-     * from the content stream with sampling — no whole-page byte
-     * copy first.
+     * table when it has them (primed by the scanner itself since
+     * v1.0.16; see TreeDocs for why reconstructing the listing from
+     * the stored URI through DocumentFile broke in v1.0.13–15),
+     * else from a fresh DocumentsContract enumeration via
+     * TreeDocs.listImageChildren. Pages decode straight from the
+     * content stream with sampling — no whole-page byte copy first.
      */
     private class FolderProvider(
         private val resolver: android.content.ContentResolver,
@@ -268,7 +267,7 @@ class ImageReaderActivity : BaseActivity() {
                             pageCache.folderChildren(bookUri, it.size, it.lastModified)
                         } ?: com.dannycom888.myreading.data.TreeDocs
                             .listImageChildren(this, Uri.parse(bookUri))
-                            .map { it.uri.toString() }
+                            .map { it.toString() }
                             .also { listed ->
                                 if (entry != null) {
                                     pageCache.putFolderChildren(

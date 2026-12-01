@@ -119,6 +119,13 @@ class ImagePageCache(private val dir: File) {
     }
 
     fun putFolderChildren(uri: String, size: Long, lastModified: Long, children: List<String>) {
+        // NEVER cache an empty child listing (v1.0.16): an empty
+        // enumeration of a folder-of-images directory is an ERROR
+        // (the listing path failed), not a result — a folder only
+        // becomes an IMAGES entry because the scanner counted ≥3
+        // images in it. Caching the empty list would fail every
+        // later open of that book instantly and forever.
+        if (children.isEmpty()) return
         write(
             uri, size, lastModified, KIND_FOLDER,
             children.map { "child\t${enc(it)}" },
@@ -201,7 +208,14 @@ class ImagePageCache(private val dir: File) {
     }
 
     private companion object {
-        const val HEADER = "imagepages-v1"
+        // v2 (v1.0.16): every v1-era FOLDER table is discarded sight
+        // unseen — v1.0.14/v1.0.15 wrote them from the broken
+        // DocumentFile URI round trip, so a stored listing can be
+        // the wrong directory's children (or an artefact of the
+        // failed enumeration) and must never be served. BUKA/EPUB
+        // tables re-pay their one-time parse, which is cheap next
+        // to a permanently wrong folder book.
+        const val HEADER = "imagepages-v2"
         const val KIND_BUKA = "BUKA"
         const val KIND_EPUB = "EPUB"
         const val KIND_FOLDER = "FOLDER"

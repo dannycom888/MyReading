@@ -1,6 +1,13 @@
 package com.dannycom888.myreading.model
 
 /**
+ * The ids parsed out of a SAF documents URI by
+ * [ImageBooks.docIdsOf]: the tree id (null for a bare document URI)
+ * and the document id of the directory itself.
+ */
+data class DocIds(val treeId: String?, val documentId: String)
+
+/**
  * Image-content book support (v1.0.13) — the pure decisions behind
  * the image-page reader, kept Android-free so they are unit-tested:
  *
@@ -33,6 +40,40 @@ object ImageBooks {
 
     /** Extracted-text floor for the text reader, in trimmed chars. */
     const val MIN_READABLE_CHARS = 50
+
+    /**
+     * The ids inside a SAF documents URI, parsed from its DECODED
+     * path segments (v1.0.16). The folder-of-images fix enumerates a
+     * directory with DocumentsContract directly, which needs BOTH
+     * ids spelled out — the tree id and the target folder's own
+     * document id. Reconstructing them via DocumentFile.fromTreeUri
+     * proved unreliable on device: in androidx.documentfile 1.0.1
+     * fromTreeUri keeps the /document/ id ONLY when the framework's
+     * DocumentsContract.isDocumentUri() recognises the stored URI,
+     * and silently falls back to the TREE ROOT id otherwise, so
+     * listFiles() enumerated the wrong directory and every folder
+     * book came up empty. Parsing the segments ourselves removes
+     * that branch entirely.
+     *
+     * Forms:
+     *  - [tree, treeId, document, docId] → the scanner's stored
+     *    form: treeId + the folder's docId;
+     *  - [tree, treeId] → a plain tree URI: the folder IS the tree
+     *    root, so docId = treeId;
+     *  - [document, docId] → a bare document URI: no tree, docId
+     *    only (treeId null);
+     *  - anything else → null (not a documents URI we can list).
+     */
+    fun docIdsOf(pathSegments: List<String>): DocIds? = when {
+        pathSegments.size == 4 && pathSegments[0] == "tree" &&
+            pathSegments[2] == "document" ->
+            DocIds(treeId = pathSegments[1], documentId = pathSegments[3])
+        pathSegments.size == 2 && pathSegments[0] == "tree" ->
+            DocIds(treeId = pathSegments[1], documentId = pathSegments[1])
+        pathSegments.size == 2 && pathSegments[0] == "document" ->
+            DocIds(treeId = null, documentId = pathSegments[1])
+        else -> null
+    }
 
     /**
      * True when a parsed text book has essentially no text — the

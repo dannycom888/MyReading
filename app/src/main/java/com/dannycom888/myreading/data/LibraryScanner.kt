@@ -23,6 +23,14 @@ import com.dannycom888.myreading.model.ImageBooks
  * directory's images in natural filename order. Recursion into
  * subdirectories is unchanged — a mixed folder stays a folder and
  * any image-only grandchild still collapses at its own level.
+ *
+ * The scan is also the PRIMARY source of the entry's page list
+ * (v1.0.16): the walk holds live DocumentFile handles whose
+ * listing is known-good (it just counted the images), so the
+ * ordered child URIs are written into [ImagePageCache] right here.
+ * Reconstructing the listing later from the stored URI string is
+ * only a fallback — that round trip is what broke folder books in
+ * v1.0.13–v1.0.15 (see TreeDocs).
  */
 object LibraryScanner {
 
@@ -33,15 +41,22 @@ object LibraryScanner {
             null
         } ?: return emptyList()
         val out = ArrayList<BookEntry>()
+        val pageCache = ImagePageCache(context.filesDir)
         try {
-            walk(root, "", out, removed)
+            walk(root, "", out, removed, pageCache)
         } catch (t: Throwable) {
             // Return whatever was collected before the failure.
         }
         return out.sortedWith(compareBy({ it.folder }, { it.title.lowercase() }))
     }
 
-    private fun walk(dir: DocumentFile, folder: String, out: MutableList<BookEntry>, removed: Set<String>) {
+    private fun walk(
+        dir: DocumentFile,
+        folder: String,
+        out: MutableList<BookEntry>,
+        removed: Set<String>,
+        pageCache: ImagePageCache,
+    ) {
         val children = try {
             dir.listFiles()
         } catch (t: Throwable) {
@@ -51,12 +66,16 @@ object LibraryScanner {
         var imageBytes = 0L
         var imageModified = 0L
         var bookCount = 0
+        // (name, uri) of this directory's image children — the page
+        // list of the IMAGES entry synthesised below, in walk order
+        // for now; sorted into page order when primed.
+        val imageChildren = ArrayList<Pair<String, String>>()
         for (child in children) {
             try {
                 if (child.isDirectory) {
                     val name = child.name ?: continue
                     val sub = if (folder.isEmpty()) name else "$folder/$name"
-                    walk(child, sub, out, removed)
+                    walk(child, sub, out, removed, pageCache)
                 } else if (child.isFile) {
                     val name = child.name ?: continue
                     val format = BookEntry.formatOf(name)
@@ -78,6 +97,7 @@ object LibraryScanner {
                         imageCount++
                         imageBytes += child.length()
                         imageModified = maxOf(imageModified, child.lastModified())
+                        imageChildren.add(name to child.uri.toString())
                     }
                 }
             } catch (t: Throwable) {
@@ -98,6 +118,16 @@ object LibraryScanner {
                         lastModified = imageModified,
                     )
                 )
+                // Prime the page table with the SAME identity the
+                // entry carries (uri | total image bytes | newest
+                // image mtime), so the reader and the cover loader
+                // serve this exact list and never re-derive it from
+                // the stored URI. putFolderChildren refuses empty
+                // lists; qualifying means ≥3 images were counted.
+                val ordered = imageChildren
+                    .sortedWith(compareBy(ImageBooks.NATURAL_ORDER) { it.first })
+                    .map { it.second }
+                pageCache.putFolderChildren(dirUri, imageBytes, imageModified, ordered)
             }
         }
     }
