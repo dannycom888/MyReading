@@ -1,5 +1,20 @@
 # My Reading / 我的阅读
 
+## 截图展示
+
+<table>
+<tr>
+<td align="center"><img src="docs/screenshots/shelf-root.jpg" width="260" alt="书架"></td>
+<td align="center"><img src="docs/screenshots/shelf-folder.jpg" width="260" alt="文件夹"></td>
+<td align="center"><img src="docs/screenshots/reader.jpg" width="260" alt="阅读"></td>
+</tr>
+<tr>
+<td align="center">书架</td>
+<td align="center">文件夹</td>
+<td align="center">阅读</td>
+</tr>
+</table>
+
 A local-only Android e-book reader in the spirit of Moon+ Reader Pro.
 No INTERNET permission, no network code. Books are read in place through
 a user-picked folder (SAF) and are never modified or deleted.
