@@ -163,4 +163,42 @@ class PdfNavTest {
         assertEquals(0, swipe(-200f, 150f, 200)) // |dx| < 1.5 * |dy|
         assertEquals(0, swipe(0f, 0f, 100)) // a tap is not a swipe
     }
+
+    // ---------------------------------- tap zones / bar toggle
+
+    // The PDF reader's centre-tap bar toggle lives or dies on the
+    // zone split being exactly the thirds the readers have always
+    // used: left/right turn pages, centre toggles the bars. A zone
+    // bug here either turns pages when the user wants the bars
+    // gone or swallows page turns near the middle.
+
+    @Test
+    fun tapZonesSplitIntoThirds() {
+        // Width 900: thirds at 300 and 600.
+        assertEquals(-1, PdfNav.tapZone(0f, 900))
+        assertEquals(-1, PdfNav.tapZone(299f, 900))
+        assertEquals(0, PdfNav.tapZone(300f, 900)) // boundary is centre
+        assertEquals(0, PdfNav.tapZone(450f, 900))
+        assertEquals(0, PdfNav.tapZone(600f, 900)) // boundary is centre
+        assertEquals(1, PdfNav.tapZone(601f, 900))
+        assertEquals(1, PdfNav.tapZone(899f, 900))
+    }
+
+    @Test
+    fun tapZonesUseIntegerThirds() {
+        // Width 1000: integer thirds are 333 and 666 — the same
+        // arithmetic the tap handlers have always run (w / 3,
+        // w * 2 / 3 on the Int width), not 333.3 / 666.7.
+        assertEquals(-1, PdfNav.tapZone(332f, 1000))
+        assertEquals(0, PdfNav.tapZone(333f, 1000))
+        assertEquals(0, PdfNav.tapZone(666f, 1000))
+        assertEquals(1, PdfNav.tapZone(667f, 1000))
+    }
+
+    @Test
+    fun tapZoneDegenerateWidthIsCentre() {
+        // No page turn off a zero-width (not yet laid out) view.
+        assertEquals(0, PdfNav.tapZone(10f, 0))
+        assertEquals(0, PdfNav.tapZone(10f, -5))
+    }
 }

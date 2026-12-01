@@ -33,6 +33,25 @@ object PdfNav {
         if (pageCount <= 0) 0.0 else (page + 1) * 100.0 / pageCount
 
     /**
+     * Which horizontal zone a tap at [x] falls in, for a view
+     * [width] px wide: -1 = left third (previous page), 0 = centre
+     * third, +1 = right third (next page). The same thirds the text
+     * reader has always used — its centre third toggles the menu;
+     * the PDF reader's centre third toggles its top/bottom bars.
+     * Only consulted for a confirmed single tap, so drags, pinches
+     * and page-turn swipes never reach it. A degenerate width
+     * reports centre: no page turn off a not-yet-laid-out view.
+     */
+    fun tapZone(x: Float, width: Int): Int {
+        if (width <= 0) return 0
+        return when {
+            x < width / 3 -> -1
+            x > width * 2 / 3 -> 1
+            else -> 0
+        }
+    }
+
+    /**
      * Does a completed touch gesture turn the page, and which way?
      * Returns +1 (next), -1 (previous) or 0 (not a page turn).
      *

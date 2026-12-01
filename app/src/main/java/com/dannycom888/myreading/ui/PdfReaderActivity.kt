@@ -36,8 +36,9 @@ import kotlin.math.min
  * page numbers. Pinch / double-tap zoom; when not zoomed, a horizontal
  * swipe or light flick turns the page (v1.0.7 — previously ONLY tap
  * zones and the bottom buttons turned pages, so a flick did nothing
- * at all), as do tap zones and the ‹ › buttons. All navigation
- * decisions go through [PdfNav] so they are unit-tested.
+ * at all), as do tap zones and the ‹ › buttons. A tap in the centre
+ * third toggles the top/bottom bars (they start visible). All
+ * navigation decisions go through [PdfNav] so they are unit-tested.
  */
 class PdfReaderActivity : BaseActivity() {
 
@@ -45,6 +46,9 @@ class PdfReaderActivity : BaseActivity() {
     private lateinit var bookmarkExport: BookmarkExportHelper
     private lateinit var image: ImageView
     private lateinit var statusView: TextView
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomBar: LinearLayout
+    private var barsVisible = true
 
     private var bookUri: String = ""
     private var pfd: ParcelFileDescriptor? = null
@@ -117,13 +121,14 @@ class PdfReaderActivity : BaseActivity() {
             scaleType = ImageView.ScaleType.MATRIX
             setOnTouchListener { _, ev -> onImageTouch(ev) }
         }
-        // Top info bar (Feature 6, v1.0.8): this reader's chrome
-        // is always-on — there is no menu toggle to share — so
-        // the Moon+-style bar the user asked for is a permanent
-        // slim row at the top: back to the shelf (finish(), same
-        // as the bottom row's 退出) plus the book's title, one
-        // line, ellipsised. Styled like the bottom button row.
-        val topBar = LinearLayout(this).apply {
+        // Top info bar (Feature 6, v1.0.8): a slim row at the top —
+        // back to the shelf (finish(), same as the bottom row's
+        // 退出) plus the book's title, one line, ellipsised. Styled
+        // like the bottom button row. It started out always-on;
+        // the bars now toggle together on a centre tap (see
+        // toggleBars) — visible at open, hidden for full-height
+        // reading, exactly like the text reader's menu.
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(0xEE333333.toInt())
@@ -156,16 +161,16 @@ class PdfReaderActivity : BaseActivity() {
             setPadding(dp(12), dp(3), dp(12), dp(3))
         }
         root.addView(statusView)
-        val row = LinearLayout(this).apply {
+        bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xEE333333.toInt())
         }
-        row.addView(barButton("‹") { turnPage(-1) })
-        row.addView(barButton(R.string.bookmarks) { showBookmarks() })
-        row.addView(barButton(R.string.add_bookmark) { addBookmark() })
-        row.addView(barButton(R.string.exit) { finish() })
-        row.addView(barButton("›") { turnPage(1) })
-        root.addView(row)
+        bottomBar.addView(barButton("‹") { turnPage(-1) })
+        bottomBar.addView(barButton(R.string.bookmarks) { showBookmarks() })
+        bottomBar.addView(barButton(R.string.add_bookmark) { addBookmark() })
+        bottomBar.addView(barButton(R.string.exit) { finish() })
+        bottomBar.addView(barButton("›") { turnPage(1) })
+        root.addView(bottomBar)
         setContentView(root)
     }
 
@@ -266,6 +271,30 @@ class PdfReaderActivity : BaseActivity() {
         renderPage()
     }
 
+    /**
+     * Centre-tap chrome toggle: the top info bar, the page-label
+     * line and the bottom button row hide and show together, the
+     * PDF reader's analogue of the text reader's menu toggle (the
+     * user: the black bars "不能收进" — could not be put away).
+     * The image view carries layout weight 1, so GONE chrome hands
+     * it the full view height on the next layout pass; the posted
+     * refit then re-fits an unzoomed page to the new area. A
+     * zoomed page keeps its matrix exactly — pan/zoom state is
+     * not the toggle's business. Same page throughout: the bitmap
+     * is not re-rendered.
+     */
+    private fun toggleBars() {
+        barsVisible = !barsVisible
+        val v = if (barsVisible) View.VISIBLE else View.GONE
+        topBar.visibility = v
+        statusView.visibility = v
+        bottomBar.visibility = v
+        image.post {
+            val d = image.drawable ?: return@post
+            if (zoom <= 1.01f) resetMatrix(d.intrinsicWidth, d.intrinsicHeight)
+        }
+    }
+
     // ------------------------------------------------------------ zoom / touch
 
     private val scaleDetector by lazy {
@@ -291,12 +320,20 @@ class PdfReaderActivity : BaseActivity() {
             }
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                if (zoom <= 1.01f) {
-                    val w = image.width
-                    when {
-                        e.x < w / 3 -> turnPage(-1)
-                        e.x > w * 2 / 3 -> turnPage(1)
-                    }
+                // Zone decision is PdfNav.tapZone (unit-tested):
+                // left / right thirds turn pages (unzoomed only,
+                // as before); the centre third toggles the bars.
+                // This callback is the "genuine quick tap" gate —
+                // GestureDetector withholds it while a drag is in
+                // progress and after a second tap lands (double-
+                // tap zoom), and a pinch (two pointers) never
+                // produces one — so zoom and pan can never toggle
+                // the bars, and a page-turn swipe (ACTION_UP path)
+                // never reaches here either.
+                when (PdfNav.tapZone(e.x, image.width)) {
+                    -1 -> if (zoom <= 1.01f) turnPage(-1)
+                    1 -> if (zoom <= 1.01f) turnPage(1)
+                    else -> toggleBars()
                 }
                 return true
             }
