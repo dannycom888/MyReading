@@ -75,4 +75,37 @@ class ShelfGroupingTest {
         assertEquals(true, names.contains("小说"))
         assertEquals("小说/古典", ShelfGrouping.childFolders(books, "小说").first())
     }
+
+    @Test
+    fun newFormatsDetect() {
+        // v1.0.13: BUKA / DOCX / DOC / PSD join format detection.
+        assertEquals(BookFormat.BUKA, BookEntry.formatOf("抓狂一族.buka"))
+        assertEquals(BookFormat.DOCX, BookEntry.formatOf("报告.docx"))
+        assertEquals(BookFormat.DOC, BookEntry.formatOf("老文档.doc"))
+        assertEquals(BookFormat.PSD, BookEntry.formatOf("封面.psd"))
+    }
+
+    @Test
+    fun collapsedImageBookOnlyForLoneImagesEntry() {
+        // A child whose ONLY entry is its own IMAGES book collapses.
+        val lone = listOf(
+            book("vol1", "comics/vol1", BookFormat.IMAGES),
+            book("别的书", "comics", BookFormat.EPUB),
+        )
+        assertEquals(
+            "vol1",
+            ShelfGrouping.collapsedImageBook(lone, "comics/vol1")?.title
+        )
+        // A real book next to it keeps the child a folder.
+        val mixed = lone + book("附带小说", "comics/vol1", BookFormat.TXT)
+        assertEquals(null, ShelfGrouping.collapsedImageBook(mixed, "comics/vol1"))
+        // An IMAGES entry deeper down does not collapse the child.
+        val deeper = listOf(book("vol1", "comics/vol1/sub", BookFormat.IMAGES))
+        assertEquals(null, ShelfGrouping.collapsedImageBook(deeper, "comics/vol1"))
+        // A lone non-images book never collapses.
+        val text = listOf(book("vol1", "comics/vol1", BookFormat.TXT))
+        assertEquals(null, ShelfGrouping.collapsedImageBook(text, "comics/vol1"))
+        // Nothing under the child: no collapse.
+        assertEquals(null, ShelfGrouping.collapsedImageBook(lone, "comics/nope"))
+    }
 }

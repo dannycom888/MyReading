@@ -40,6 +40,9 @@ object Covers {
     /** Books larger than this are not read into memory for a cover. */
     private const val MAX_BOOK_BYTES = 128 * 1024 * 1024
 
+    /** A folder-of-images cover reads its first page whole; cap it. */
+    private const val MAX_IMAGE_COVER_BYTES = 32 * 1024 * 1024
+
     /** Decoded covers are sampled down to at most this multiple of target. */
     private const val DECODE_OVERSAMPLE = 2
 
@@ -270,6 +273,13 @@ object Covers {
     private fun extractAuthor(context: Context, book: BookEntry): String {
         return try {
             val uri = Uri.parse(book.uriString)
+            if (book.format == BookFormat.DOCX) {
+                // docProps/core.xml dc:creator, random access.
+                val fromSource = withEpubSource(context, uri) {
+                    com.dannycom888.myreading.model.DocxParser.extractAuthor(it)
+                }
+                if (!fromSource.isNullOrBlank()) return fromSource.trim()
+            }
             if (book.format == BookFormat.EPUB) {
                 // Random access through the descriptor: only the
                 // container + OPF are read, however big the book is
@@ -292,6 +302,14 @@ object Covers {
                     com.dannycom888.myreading.model.UmdParser.extractAuthor(bytes)
                 BookFormat.PDF ->
                     com.dannycom888.myreading.model.PdfMetadata.author(bytes)
+                // BUKA carries an author inside its metadata blob,
+                // but the placeholder never needs it (the real cover
+                // is the first page); folder-of-images has no
+                // metadata at all; DOC/PSD carry none we read. All
+                // read as authorless here (DOCX goes through the
+                // source path above, like EPUB).
+                BookFormat.BUKA, BookFormat.IMAGES, BookFormat.DOCX,
+                BookFormat.DOC, BookFormat.PSD -> null
                 BookFormat.TXT -> null
             }.orEmpty().trim()
         } catch (t: Throwable) {
@@ -452,6 +470,81 @@ object Covers {
                     // fall through: no real cover
                 }
             }
+            BookFormat.BUKA -> {
+                try {
+                    // Random access over the descriptor (the helper
+                    // is named for EPUB but is a generic fd source):
+                    // the parser reads the header + directory only,
+                    // then exactly the cover member's bytes — a
+                    // 58 MB comic costs a few KB of IO.
+                    val coverBytes = withEpubSource(context, uri) { src ->
+                        val buka = com.dannycom888.myreading.model.BukaParser.parse(src)
+                        val member = buka.cover ?: buka.pages.firstOrNull()
+                        member?.let {
+                            com.dannycom888.myreading.model.BukaParser.pageBytes(src, it)
+                        }
+                    }
+                    if (coverBytes != null) decodeBytesCapped(coverBytes)?.let { return it }
+                } catch (t: Throwable) {
+                    // fall through: no real cover
+                }
+            }
+            BookFormat.IMAGES -> {
+                try {
+                    // Cover = the folder's first image in natural
+                    // filename order (same order the reader uses).
+                    val dir = androidx.documentfile.provider.DocumentFile
+                        .fromSingleUri(context, uri)
+                    val first = dir?.listFiles()
+                        ?.filter {
+                            it.isFile && com.dannycom888.myreading.model.ImageBooks
+                                .isImageFile(it.name ?: "")
+                        }
+                        ?.minWithOrNull(
+                            compareBy(
+                                com.dannycom888.myreading.model.ImageBooks.NATURAL_ORDER
+                            ) { it.name ?: "" }
+                        )
+                    if (first != null) {
+                        val bytes = context.contentResolver.openInputStream(first.uri)
+                            ?.use { readCapped(it, MAX_IMAGE_COVER_BYTES) }
+                        if (bytes != null) decodeBytesCapped(bytes)?.let { return it }
+                    }
+                } catch (t: Throwable) {
+                    // fall through: no real cover
+                }
+            }
+            BookFormat.DOCX -> {
+                try {
+                    // First embedded media image, via random access.
+                    val coverBytes = withEpubSource(context, uri) {
+                        com.dannycom888.myreading.model.DocxParser.extractCover(it)
+                    }
+                    if (coverBytes != null) decodeBytesCapped(coverBytes)?.let { return it }
+                } catch (t: Throwable) {
+                    // fall through: no real cover
+                }
+            }
+            BookFormat.PSD -> {
+                try {
+                    // The merged composite IS the cover (and the
+                    // book's only page). A PSD saved without one
+                    // throws in the parser → placeholder.
+                    val composite = withEpubSource(context, uri) {
+                        com.dannycom888.myreading.model.PsdParser.parse(it, W * DECODE_OVERSAMPLE)
+                    }
+                    if (composite != null) {
+                        val bmp = Bitmap.createBitmap(
+                            composite.pixels, composite.width, composite.height,
+                            Bitmap.Config.ARGB_8888
+                        )
+                        return scaleFit(bmp)
+                    }
+                } catch (t: Throwable) {
+                    // fall through: no real cover
+                }
+            }
+            BookFormat.DOC -> Unit
             BookFormat.TXT -> Unit
         }
         return null

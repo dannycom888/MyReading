@@ -131,7 +131,7 @@ object EpubParser {
         val entries = EntryReader(source)
         val container = entries.read("META-INF/container.xml")?.let { String(it, Charsets.UTF_8) }
             ?: throw IllegalArgumentException("not an epub: no container.xml")
-        val opfPath = Regex("""<(?:[A-Za-z_][\w.-]*:)?rootfile[^>]*full-path="([^"]+)"""").find(container)?.groupValues?.get(1)
+        val opfPath = ROOTFILE_REGEX.find(container)?.groupValues?.get(1)
             ?: throw IllegalArgumentException("not an epub: no rootfile")
         val opfDir = opfPath.substringBeforeLast('/', "")
         val opf = String(entries.read(opfPath) ?: throw IllegalArgumentException("opf missing"), Charsets.UTF_8)
@@ -141,14 +141,14 @@ object EpubParser {
 
         // manifest: id -> href
         val manifest = HashMap<String, String>()
-        for (m in Regex("""<(?:[A-Za-z_][\w.-]*:)?item\s+[^>]*>""").findAll(opf)) {
+        for (m in ITEM_REGEX.findAll(opf)) {
             val tag = m.value
             val id = attrVal(tag, "id") ?: continue
             val href = attrVal(tag, "href") ?: continue
             manifest[id] = href
         }
         // spine: ordered itemrefs
-        val spineIds = Regex("""<(?:[A-Za-z_][\w.-]*:)?itemref\s+[^>]*idref="([^"]+)"""").findAll(opf)
+        val spineIds = ITEMREF_REGEX.findAll(opf)
             .map { it.groupValues[1] }.toList()
 
         // NCX chapter titles keyed by content src (without fragment).
@@ -158,11 +158,11 @@ object EpubParser {
             val ncxBytes = entries.read(join(opfDir, ncxHref))
             if (ncxBytes != null) {
                 val ncx = String(ncxBytes, Charsets.UTF_8)
-                for (m in Regex("""<(?:[A-Za-z_][\w.-]*:)?navPoint[^>]*>(.*?)</(?:[A-Za-z_][\w.-]*:)?navPoint>""", RegexOption.DOT_MATCHES_ALL).findAll(ncx)) {
+                for (m in NAVPOINT_REGEX.findAll(ncx)) {
                     val block = m.groupValues[1]
-                    val label = Regex("""<(?:[A-Za-z_][\w.-]*:)?text>(.*?)</(?:[A-Za-z_][\w.-]*:)?text>""", RegexOption.DOT_MATCHES_ALL)
+                    val label = NAV_TEXT_REGEX
                         .find(block)?.groupValues?.get(1)?.let { stripTags(it).trim() }
-                    val src = Regex("""<(?:[A-Za-z_][\w.-]*:)?content[^>]*src="([^"]+)"""").find(block)?.groupValues?.get(1)
+                    val src = NAV_CONTENT_REGEX.find(block)?.groupValues?.get(1)
                     if (!label.isNullOrBlank() && src != null) {
                         ncxTitles[src.substringBefore('#')] = label
                     }
@@ -172,10 +172,10 @@ object EpubParser {
 
         // Cover: meta name="cover" content=id, or guide reference type=cover.
         var coverBytes: ByteArray? = null
-        val coverId = Regex("""<(?:[A-Za-z_][\w.-]*:)?meta[^>]*name="cover"[^>]*content="([^"]+)"""").find(opf)?.groupValues?.get(1)
-            ?: Regex("""<(?:[A-Za-z_][\w.-]*:)?meta[^>]*content="([^"]+)"[^>]*name="cover"""").find(opf)?.groupValues?.get(1)
+        val coverId = COVER_META1_REGEX.find(opf)?.groupValues?.get(1)
+            ?: COVER_META2_REGEX.find(opf)?.groupValues?.get(1)
         val coverHref = coverId?.let { manifest[it] }
-            ?: Regex("""<(?:[A-Za-z_][\w.-]*:)?reference[^>]*type="cover"[^>]*href="([^"]+)"""").find(opf)?.groupValues?.get(1)
+            ?: COVER_REF_REGEX.find(opf)?.groupValues?.get(1)
             ?: manifest.entries.firstOrNull {
                 it.value.lowercase().let { h -> h.contains("cover") && (h.endsWith(".jpg") || h.endsWith(".jpeg") || h.endsWith(".png")) }
             }?.value
@@ -229,7 +229,7 @@ object EpubParser {
             val entries = EntryReader(source)
             val container = entries.read("META-INF/container.xml")
                 ?.let { String(it, Charsets.UTF_8) } ?: return null
-            val opfPath = Regex("""<(?:[A-Za-z_][\w.-]*:)?rootfile[^>]*full-path="([^"]+)"""")
+            val opfPath = ROOTFILE_REGEX
                 .find(container)?.groupValues?.get(1) ?: return null
             val opf = String(entries.read(opfPath) ?: return null, Charsets.UTF_8)
             tagText(opf, "dc:creator").trim().takeIf { it.isNotEmpty() }
@@ -253,19 +253,19 @@ object EpubParser {
     private fun extractCoverOrNull(source: ZipByteSource): ByteArray? {
         val entries = EntryReader(source)
         val container = entries.read("META-INF/container.xml")?.let { String(it, Charsets.UTF_8) } ?: return null
-        val opfPath = Regex("""<(?:[A-Za-z_][\w.-]*:)?rootfile[^>]*full-path="([^"]+)"""").find(container)?.groupValues?.get(1) ?: return null
+        val opfPath = ROOTFILE_REGEX.find(container)?.groupValues?.get(1) ?: return null
         val opfDir = opfPath.substringBeforeLast('/', "")
         val opf = String(entries.read(opfPath) ?: return null, Charsets.UTF_8)
         val manifest = HashMap<String, String>()
-        for (m in Regex("""<(?:[A-Za-z_][\w.-]*:)?item\s+[^>]*>""").findAll(opf)) {
+        for (m in ITEM_REGEX.findAll(opf)) {
             val id = attrVal(m.value, "id") ?: continue
             val href = attrVal(m.value, "href") ?: continue
             manifest[id] = href
         }
-        val coverId = Regex("""<(?:[A-Za-z_][\w.-]*:)?meta[^>]*name="cover"[^>]*content="([^"]+)"""").find(opf)?.groupValues?.get(1)
-            ?: Regex("""<(?:[A-Za-z_][\w.-]*:)?meta[^>]*content="([^"]+)"[^>]*name="cover"""").find(opf)?.groupValues?.get(1)
+        val coverId = COVER_META1_REGEX.find(opf)?.groupValues?.get(1)
+            ?: COVER_META2_REGEX.find(opf)?.groupValues?.get(1)
         val coverHref = coverId?.let { manifest[it] }
-            ?: Regex("""<(?:[A-Za-z_][\w.-]*:)?reference[^>]*type="cover"[^>]*href="([^"]+)"""").find(opf)?.groupValues?.get(1)
+            ?: COVER_REF_REGEX.find(opf)?.groupValues?.get(1)
             ?: manifest.entries.firstOrNull {
                 it.value.lowercase().let { h -> h.contains("cover") && (h.endsWith(".jpg") || h.endsWith(".jpeg") || h.endsWith(".png")) }
             }?.value
@@ -280,32 +280,38 @@ object EpubParser {
 
     fun htmlToText(html: String): String {
         var s = html
-        s = Regex("""<script.*?</script>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).replace(s, "")
-        s = Regex("""<style.*?</style>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).replace(s, "")
-        s = Regex("""<(br|/p|/div|/h[1-6]|/li|/tr)[^>]*>""", RegexOption.IGNORE_CASE).replace(s, "\n")
-        s = Regex("""<[^>]+>""").replace(s, "")
+        s = SCRIPT_REGEX.replace(s, "")
+        s = STYLE_REGEX.replace(s, "")
+        s = BLOCK_BREAK_REGEX.replace(s, "\n")
+        s = ANY_TAG_REGEX.replace(s, "")
         s = unescape(s)
-        s = s.replace(Regex("""[ \t\x0B\f]+"""), " ")
-        s = s.replace(Regex("""\n[ ]+"""), "\n")
-        s = s.replace(Regex("""(\n\s*){3,}"""), "\n\n")
+        s = s.replace(HSPACE_REGEX, " ")
+        s = s.replace(NL_SPACE_REGEX, "\n")
+        s = s.replace(MULTI_NL_REGEX, "\n\n")
         return s
     }
 
-    fun stripTags(s: String): String = unescape(Regex("""<[^>]+>""").replace(s, ""))
+    fun stripTags(s: String): String = unescape(ANY_TAG_REGEX.replace(s, ""))
 
     fun unescape(s: String): String = s
         .replace("&nbsp;", " ").replace("&#160;", " ")
         .replace("&lt;", "<").replace("&gt;", ">")
         .replace("&quot;", "\"").replace("&apos;", "'")
-        .replace(Regex("""&#(\d+);""")) { it.groupValues[1].toInt().toChar().toString() }
+        .replace(NUM_ENTITY_REGEX) { it.groupValues[1].toInt().toChar().toString() }
         .replace("&amp;", "&")
 
+    private val tagTextCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+    private val attrValCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
     private fun tagText(xml: String, tag: String): String =
-        Regex("""<$tag[^>]*>(.*?)</$tag>""", RegexOption.DOT_MATCHES_ALL).find(xml)
-            ?.groupValues?.get(1)?.let { stripTags(it).trim() } ?: ""
+        tagTextCache.getOrPut(tag) {
+            Regex("""<$tag[^>]*>(.*?)</$tag>""", RegexOption.DOT_MATCHES_ALL)
+        }.find(xml)?.groupValues?.get(1)?.let { stripTags(it).trim() } ?: ""
 
     private fun attrVal(tag: String, name: String): String? =
-        Regex("""$name="([^"]+)"""").find(tag)?.groupValues?.get(1)
+        attrValCache.getOrPut(name) {
+            Regex("""$name="([^"]+)"""")
+        }.find(tag)?.groupValues?.get(1)
 
     fun join(dir: String, href: String): String {
         val clean = href.replace("%20", " ")
@@ -324,6 +330,30 @@ object EpubParser {
         }
         return parts.joinToString("/")
     }
+
+    // Precompiled patterns (v1.0.13 quick win): these used to be
+    // built per call — htmlToText alone compiled seven regexes per
+    // spine document, which dominated EPUB open time. All patterns
+    // are verbatim copies of the old per-call ones; outputs are
+    // byte-identical (pinned by the EPUB tests + parse-equality
+    // checks on the real fixtures).
+    private val ROOTFILE_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?rootfile[^>]*full-path="([^"]+)"""")
+    private val ITEM_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?item\s+[^>]*>""")
+    private val ITEMREF_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?itemref\s+[^>]*idref="([^"]+)"""")
+    private val NAVPOINT_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?navPoint[^>]*>(.*?)</(?:[A-Za-z_][\w.-]*:)?navPoint>""", RegexOption.DOT_MATCHES_ALL)
+    private val NAV_TEXT_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?text>(.*?)</(?:[A-Za-z_][\w.-]*:)?text>""", RegexOption.DOT_MATCHES_ALL)
+    private val NAV_CONTENT_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?content[^>]*src="([^"]+)"""")
+    private val COVER_META1_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?meta[^>]*name="cover"[^>]*content="([^"]+)"""")
+    private val COVER_META2_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?meta[^>]*content="([^"]+)"[^>]*name="cover"""")
+    private val COVER_REF_REGEX = Regex("""<(?:[A-Za-z_][\w.-]*:)?reference[^>]*type="cover"[^>]*href="([^"]+)"""")
+    private val SCRIPT_REGEX = Regex("""<script.*?</script>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val STYLE_REGEX = Regex("""<style.*?</style>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val BLOCK_BREAK_REGEX = Regex("""<(br|/p|/div|/h[1-6]|/li|/tr)[^>]*>""", RegexOption.IGNORE_CASE)
+    private val ANY_TAG_REGEX = Regex("""<[^>]+>""")
+    private val HSPACE_REGEX = Regex("""[ \t\x0B\f]+""")
+    private val NL_SPACE_REGEX = Regex("""\n[ ]+""")
+    private val MULTI_NL_REGEX = Regex("""(\n\s*){3,}""")
+    private val NUM_ENTITY_REGEX = Regex("""&#(\d+);""")
 
     /** Matches an <img> or SVG <image> reference inside a spine document. */
     private val IMAGE_TAG = Regex("""<(img|image)\b""", RegexOption.IGNORE_CASE)
@@ -425,12 +455,15 @@ object EpubParser {
      * window), preserving the old partial-read behaviour for
      * corrupt files.
      */
-    private class EntryReader(private val source: ZipByteSource) {
+    internal class EntryReader(private val source: ZipByteSource) {
         private val directory: Map<String, CdEntry>? = readCentralDirectory(source)
         private val legacy: Map<String, ByteArray>? =
             if (directory == null) unzip(SourceInputStream(source)) else null
         private val cache = HashMap<String, ByteArray?>()
         private var retainedBytes = 0L
+
+        /** All entry names in the archive (v1.0.13, for DOCX media). */
+        fun names(): Set<String> = legacy?.keys ?: directory?.keys ?: emptySet()
 
         fun read(name: String): ByteArray? {
             legacy?.let { return it[name] }

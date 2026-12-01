@@ -36,6 +36,9 @@ object ShelfArt {
     private var wall: Bitmap? = null
 
     @Volatile
+    private var rootWall: Bitmap? = null
+
+    @Volatile
     private var board: Bitmap? = null
 
     @Volatile
@@ -67,6 +70,56 @@ object ShelfArt {
         // 1:1 pixel mapping in the drawable: tile px == screen px.
         bmp.density = context.resources.displayMetrics.densityDpi
         wall = bmp
+        return bmp
+    }
+
+    /**
+     * Root-grid wall WITH shelf boards (v1.0.13): one tile is one
+     * grid row tall — the row pitch (cell 190dp + 12dp spacing =
+     * 202dp) — with a shelf board drawn across its bottom 21dp,
+     * aligned so the board lands exactly under each grid row (the
+     * grid's 10dp top padding puts the first row's bottom at
+     * 200dp). The caller tiles it MIRROR in X (grain continuity,
+     * board is near-symmetric) and REPEAT in Y (boards must never
+     * flip). Empty rows below the content therefore still show
+     * boards: the bookcase looks complete down the whole screen.
+     * Note the grid background does not scroll with the content —
+     * with a short shelf (the case this serves) there is no scroll
+     * and the boards sit exactly under the rows.
+     */
+    fun rootWallBitmap(context: Context): Bitmap {
+        rootWall?.let { return it }
+        val wallBmp = wallBitmap(context)
+        val density = context.resources.displayMetrics.density
+        val pitch = (202 * density).toInt().coerceAtLeast(1)
+        val boardTop = (179 * density).toInt()
+        val boardH = (21 * density).toInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(wallBmp.width, pitch, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        // Fill with the wall texture, mirrored vertically so the
+        // grain has no seam inside the tile.
+        var y = 0
+        var flip = false
+        while (y < pitch) {
+            if (!flip) {
+                c.drawBitmap(wallBmp, 0f, y.toFloat(), null)
+            } else {
+                val m = Matrix().apply {
+                    postScale(1f, -1f)
+                    postTranslate(0f, (y + wallBmp.height).toFloat())
+                }
+                c.drawBitmap(wallBmp, m, null)
+            }
+            y += wallBmp.height
+            flip = !flip
+        }
+        c.drawBitmap(
+            boardBitmap(), null,
+            RectF(0f, boardTop.toFloat(), wallBmp.width.toFloat(), (boardTop + boardH).toFloat()),
+            null
+        )
+        bmp.density = context.resources.displayMetrics.densityDpi
+        rootWall = bmp
         return bmp
     }
 

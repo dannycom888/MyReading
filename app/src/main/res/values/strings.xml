@@ -97,6 +97,7 @@
     <string name="loading_book">正在打开…</string>
     <string name="drm_protected">这本书有加密保护，打不开</string>
     <string name="comic_umd_unsupported">漫画版 UMD 暂不支持</string>
+    <string name="no_readable_text">这本书没有可读的文字内容</string>
     <string name="file_missing">文件找不到了（可能被移动，或存储卡未插入）</string>
     <string name="page_label">第 %1$d / %2$d 页</string>
     <string name="about_version">版本 %1$s</string>

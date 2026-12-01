@@ -662,6 +662,7 @@ class ReaderActivity : BaseActivity() {
     private fun loadBook() {
         thread {
             var error: String? = null
+            var mobiImage: com.dannycom888.myreading.model.MobiParser.MobiResult.Image? = null
             try {
                 val uri = Uri.parse(bookUri)
                 val book = store.books.firstOrNull { it.uriString == bookUri }
@@ -673,10 +674,20 @@ class ReaderActivity : BaseActivity() {
                         if (epub.title.isNotBlank()) bookTitle = epub.title
                     }
                     BookFormat.MOBI -> {
-                        val mobi = com.dannycom888.myreading.model.MobiParser.parse(readWholeFile(uri))
-                        fullText = mobi.fullText
-                        chapters = ChapterSplitter.split(fullText, bookTitle)
-                        if (mobi.title.isNotBlank()) bookTitle = mobi.title
+                        // v1.0.13: parseBook classifies image comics
+                        // (starved text + many <img recindex> refs)
+                        // — those hand off to the image reader below
+                        // instead of opening as a blank 1-char book.
+                        when (val result =
+                            com.dannycom888.myreading.model.MobiParser.parseBook(readWholeFile(uri))) {
+                            is com.dannycom888.myreading.model.MobiParser.MobiResult.Image ->
+                                mobiImage = result
+                            is com.dannycom888.myreading.model.MobiParser.MobiResult.Text -> {
+                                fullText = result.book.fullText
+                                chapters = ChapterSplitter.split(fullText, bookTitle)
+                                if (result.book.title.isNotBlank()) bookTitle = result.book.title
+                            }
+                        }
                     }
                     BookFormat.UMD -> {
                         val umd = com.dannycom888.myreading.model.UmdParser.parse(readWholeFile(uri))
@@ -684,15 +695,45 @@ class ReaderActivity : BaseActivity() {
                         chapters = umd.chapters
                         if (umd.title.isNotBlank()) bookTitle = umd.title
                     }
+                    BookFormat.DOCX -> {
+                        // v1.0.13: Word OOXML — a text book riding
+                        // the EPUB zip machinery (random access).
+                        val docx = parseDocxDevice(uri, book)
+                        fullText = docx.fullText
+                        chapters = docx.chapters
+                        if (docx.title.isNotBlank()) bookTitle = docx.title
+                    }
+                    BookFormat.DOC -> {
+                        // v1.0.13: legacy OLE Word — best-effort
+                        // piece-table extraction; failure throws
+                        // DocTextException → 没有可读文字 below.
+                        val doc = com.dannycom888.myreading.model.DocParser.parse(readWholeFile(uri))
+                        fullText = doc.fullText
+                        chapters = ChapterSplitter.split(fullText, bookTitle)
+                    }
                     else -> {
                         fullText = TextCodec.normalize(TextCodec.decode(readWholeFile(uri)))
                         chapters = ChapterSplitter.split(fullText, bookTitle)
                     }
                 }
+                // No more blank books (v1.0.13): a "text" book with
+                // essentially no text and no image route fails
+                // loudly through the same funnel, with its own
+                // message — it must not open as one blank page.
+                // UMD is exempt (its parser already refuses empty
+                // books); image MOBIs took the other route above.
+                if (error == null && mobiImage == null &&
+                    book?.format != BookFormat.UMD &&
+                    com.dannycom888.myreading.model.ImageBooks.isTextStarved(fullText)
+                ) {
+                    error = getString(R.string.no_readable_text)
+                }
             } catch (e: com.dannycom888.myreading.model.MobiDrmException) {
                 error = getString(R.string.drm_protected)
             } catch (e: com.dannycom888.myreading.model.ComicUmdException) {
                 error = getString(R.string.comic_umd_unsupported)
+            } catch (e: com.dannycom888.myreading.model.DocTextException) {
+                error = getString(R.string.no_readable_text)
             } catch (t: Throwable) {
                 // Not just Exception: an OutOfMemoryError on a huge or
                 // hostile book must land on the same controlled
@@ -701,8 +742,35 @@ class ReaderActivity : BaseActivity() {
             }
             // EVERY outcome funnels through finishLoad: content, or
             // the failure toast. There is no path where the loader
-            // thread ends and the screen just stays blank.
-            runOnUiThread { finishLoad(error) }
+            // thread ends and the screen just stays blank. The one
+            // detour is an image MOBI, which hands off to the image
+            // reader (it marks last-read itself on success).
+            val image = mobiImage
+            runOnUiThread {
+                if (error == null && image != null) {
+                    try {
+                        loadingView.visibility = View.GONE
+                        startActivity(
+                            Intent(this, ImageReaderActivity::class.java)
+                                .putExtra(MainActivity.EXTRA_BOOK_URI, bookUri)
+                                .putExtra(
+                                    ImageReaderActivity.EXTRA_KIND,
+                                    ImageReaderActivity.KIND_MOBI
+                                )
+                                .putExtra(
+                                    ImageReaderActivity.EXTRA_PAGE_RECORDS,
+                                    image.pageRecords.toIntArray()
+                                )
+                                .putExtra(ImageReaderActivity.EXTRA_TITLE, image.title)
+                        )
+                    } catch (t: Throwable) {
+                        Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
+                    }
+                    finish()
+                } else {
+                    finishLoad(error)
+                }
+            }
         }
     }
 
@@ -745,6 +813,33 @@ class ReaderActivity : BaseActivity() {
             return EpubParser.parse(readWholeFile(uri))
         }
         throw IllegalStateException("no random access to this epub")
+    }
+
+    /** DOCX twin of [parseEpubDevice]: descriptor source, else a capped whole read. */
+    private fun parseDocxDevice(
+        uri: Uri,
+        book: com.dannycom888.myreading.model.BookEntry?,
+    ): com.dannycom888.myreading.model.DocxBook {
+        val pfd = try {
+            contentResolver.openFileDescriptor(uri, "r")
+        } catch (t: Throwable) {
+            null
+        }
+        if (pfd != null) {
+            pfd.use {
+                val channel = java.io.FileInputStream(it.fileDescriptor).channel
+                return com.dannycom888.myreading.model.DocxParser.parse(
+                    com.dannycom888.myreading.model.ChannelZipSource(channel)
+                )
+            }
+        }
+        val size = book?.size ?: -1L
+        if (size in 1..MAX_STREAM_EPUB_BYTES) {
+            return com.dannycom888.myreading.model.DocxParser.parse(
+                com.dannycom888.myreading.model.ByteArrayZipSource(readWholeFile(uri))
+            )
+        }
+        throw IllegalStateException("no random access to this docx")
     }
 
     /**

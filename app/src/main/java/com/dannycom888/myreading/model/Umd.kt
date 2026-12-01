@@ -233,6 +233,10 @@ object UmdParser {
     fun cleanText(raw: String): String = transformText(raw).trim()
 
     private fun transformText(raw: String): String {
+        // Fast path (v1.0.13 quick win): most book text contains no
+        // paragraph marks and no NULs — return it untouched instead
+        // of rebuilding it char by char. Output identical either way.
+        if (raw.none { it == '\u2029' || it == '\u2028' || it == '\u0000' }) return raw
         val sb = StringBuilder(raw.length)
         for (c in raw) {
             when (c) {
@@ -443,19 +447,30 @@ object UmdParser {
         // Transform the text (paragraph marks -> newlines, drop NULs)
         // while recording where each raw char lands in the cleaned text,
         // so declared chapter byte offsets stay exact.
-        val indexMap = IntArray(rawText.length + 1)
-        val sb = StringBuilder(rawText.length)
-        var ci = 0
-        for (i in rawText.indices) {
-            indexMap[i] = ci
-            when (val c = rawText[i]) {
-                '\u2029', '\u2028' -> { sb.append('\n'); ci++ }
-                '\u0000' -> Unit
-                else -> { sb.append(c); ci++ }
+        // Fast path (v1.0.13): when nothing needs transforming the map
+        // is the identity and the text is the raw string — skip the
+        // char-by-char rebuild (it was ~half of UMD parse time).
+        val needsTransform = rawText.any { it == '\u2029' || it == '\u2028' || it == '\u0000' }
+        val indexMap: IntArray
+        val untrimmed: String
+        if (!needsTransform) {
+            indexMap = IntArray(rawText.length + 1) { it }
+            untrimmed = rawText
+        } else {
+            indexMap = IntArray(rawText.length + 1)
+            val sb = StringBuilder(rawText.length)
+            var ci = 0
+            for (i in rawText.indices) {
+                indexMap[i] = ci
+                when (val c = rawText[i]) {
+                    '\u2029', '\u2028' -> { sb.append('\n'); ci++ }
+                    '\u0000' -> Unit
+                    else -> { sb.append(c); ci++ }
+                }
             }
+            indexMap[rawText.length] = ci
+            untrimmed = sb.toString()
         }
-        indexMap[rawText.length] = ci
-        val untrimmed = sb.toString()
         val text = untrimmed.trim()
         require(text.isNotEmpty()) { "UMD contains no readable text" }
         val leadingTrim = untrimmed.length - untrimmed.trimStart().length

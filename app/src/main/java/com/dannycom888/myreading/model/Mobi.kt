@@ -50,9 +50,25 @@ object MobiParser {
             val end = if (i + 1 < recordOffsets.size) recordOffsets[i + 1] else data.size
             return data.copyOfRange(start, end.coerceIn(start, data.size))
         }
+
+        /**
+         * The first [len] bytes of record [i] (fewer at EOF), for
+         * signature checks that must not copy a whole record — a
+         * comic MOBI holds hundreds of MB-sized JPEG records.
+         * Total: out-of-range records read as empty, never throw.
+         */
+        fun recordHead(i: Int, len: Int): ByteArray {
+            if (i !in recordOffsets.indices) return ByteArray(0)
+            val start = recordOffsets[i]
+            if (start < 0 || start >= data.size) return ByteArray(0)
+            val end = if (i + 1 < recordOffsets.size) recordOffsets[i + 1] else data.size
+            val recEnd = end.coerceIn(start, data.size)
+            return data.copyOfRange(start, minOf(recEnd, start + len))
+        }
     }
 
-    private fun palmDb(data: ByteArray): PalmDb {
+    /** PalmDB record table over [data] (also used by the image reader). */
+    fun palmDb(data: ByteArray): PalmDb {
         require(data.size >= 78) { "file too small for PalmDB" }
         val count = u16(data, 76)
         val offsets = ArrayList<Int>(count)
@@ -185,7 +201,101 @@ object MobiParser {
         else String(raw, Charset.forName("windows-1252"))
     }
 
+    /** Everything [parse] computes, kept whole for classification. */
+    private class AllParts(
+        val db: PalmDb,
+        val headers: Headers,
+        val title: String,
+        val author: String,
+        val html: String,
+        val text: String,
+        val cover: ByteArray?,
+    )
+
+    /** Result of [parseBook]: a normal text book, or an image book. */
+    sealed class MobiResult {
+        data class Text(val book: MobiBook) : MobiResult()
+        data class Image(
+            val title: String,
+            val author: String,
+            /** PalmDB record indices of the pages, in reading order. */
+            val pageRecords: List<Int>,
+            val coverBytes: ByteArray?,
+        ) : MobiResult()
+    }
+
     fun parse(data: ByteArray): MobiBook {
+        val parts = parseAll(data)
+        return MobiBook(parts.title, parts.author, parts.text, parts.cover)
+    }
+
+    /**
+     * Parse with image-comic classification (v1.0.13): a MOBI whose
+     * extracted text is starved (< [IMAGE_TEXT_LIMIT] chars) but
+     * whose HTML carries ≥ [MIN_IMAGE_REFS] `<img recindex>`
+     * references is an image book — its pages are the referenced
+     * records, in document order. The recindex→record mapping is
+     * resolved empirically: candidate bases are scored by how many
+     * references land on records starting with an image signature;
+     * the winner must reach 95%, else the pages fall back to the
+     * image records in file order. Text MOBIs — illustrated ones
+     * included — are completely untouched.
+     */
+    fun parseBook(data: ByteArray): MobiResult {
+        val parts = parseAll(data)
+        val book = MobiBook(parts.title, parts.author, parts.text, parts.cover)
+        if (parts.text.length >= IMAGE_TEXT_LIMIT) return MobiResult.Text(book)
+        val refs = IMG_RECINDEX_REGEX.findAll(parts.html)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .toList()
+        if (refs.size < MIN_IMAGE_REFS) return MobiResult.Text(book)
+        val pages = resolveImagePages(parts.db, 1 + parts.headers.textRecords, refs)
+        if (pages.size < MIN_IMAGE_REFS) return MobiResult.Text(book)
+        return MobiResult.Image(parts.title, parts.author, pages, parts.cover)
+    }
+
+    private fun resolveImagePages(db: PalmDb, fromRecord: Int, refs: List<Int>): List<Int> {
+        fun isImageRecord(i: Int): Boolean =
+            i in db.recordOffsets.indices && isImageStart(db.recordHead(i, 12))
+        val firstImage = (fromRecord until db.recordOffsets.size)
+            .firstOrNull { isImageRecord(it) }
+        val bases = LinkedHashSet<Int>()
+        if (firstImage != null) {
+            bases.add(firstImage - 1)
+            bases.add(firstImage)
+        }
+        bases.add(fromRecord - 1) // == textRecords: recindex counts text records only
+        bases.add(0)
+        var bestBase: Int? = null
+        var bestHits = -1
+        var bestCovered = -1
+        for (base in bases) {
+            if (base < 0) continue
+            var hits = 0
+            val covered = HashSet<Int>()
+            for (ref in refs) {
+                if (isImageRecord(ref + base)) {
+                    hits++
+                    covered.add(ref + base)
+                }
+            }
+            if (hits > bestHits || (hits == bestHits && covered.size > bestCovered)) {
+                bestBase = base
+                bestHits = hits
+                bestCovered = covered.size
+            }
+        }
+        if (bestBase != null && bestHits * 20 >= refs.size * 19) {
+            val base = bestBase
+            return refs.map { it + base }.filter { isImageRecord(it) }
+        }
+        // Fallback: the image records themselves, in file order.
+        val inTail = (fromRecord until db.recordOffsets.size).filter { isImageRecord(it) }
+        if (inTail.isNotEmpty()) return inTail
+        return (1 until db.recordOffsets.size).filter { isImageRecord(it) }
+    }
+
+    private fun parseAll(data: ByteArray): AllParts {
         val db = palmDb(data)
         require(db.recordOffsets.isNotEmpty()) { "no records" }
         val rec0 = db.record(0)
@@ -223,7 +333,7 @@ object MobiParser {
         val author = h.exth[100]?.let { String(it, charsetName) }?.trim().orEmpty()
         val exthTitle = h.exth[503]?.let { String(it, charsetName) }?.trim().orEmpty()
         val title = exthTitle.ifBlank { h.fullName }
-        return MobiBook(title, author, text, findCover(db, 1 + h.textRecords))
+        return AllParts(db, h, title, author, html, text, findCover(db, 1 + h.textRecords))
     }
 
     /** Author only (EXTH 100) — shelf placeholder path. Never throws. */
@@ -259,15 +369,17 @@ object MobiParser {
      * with a JPEG/PNG/GIF signature.
      */
     private fun findCover(db: PalmDb, fromRecord: Int): ByteArray? {
+        // Signature-check the record HEAD first: on a comic MOBI the
+        // old code copied every trailing record whole (hundreds of
+        // MB-sized JPEGs) before finding the first image. The head
+        // check is result-identical — isImage only reads 4 bytes.
         for (i in fromRecord until db.recordOffsets.size) {
-            val rec = db.record(i)
-            if (isImage(rec)) return rec
+            if (isImage(db.recordHead(i, 12))) return db.record(i)
         }
         // Some books place images before other trailing records only;
         // as a last resort scan every record after record 0.
         for (i in 1 until db.recordOffsets.size) {
-            val rec = db.record(i)
-            if (isImage(rec)) return rec
+            if (isImage(db.recordHead(i, 12))) return db.record(i)
         }
         return null
     }
@@ -445,4 +557,29 @@ object MobiParser {
         val gif = rec[0] == 0x47.toByte() && rec[1] == 0x49.toByte() && rec[2] == 0x46.toByte()
         return jpeg || png || gif
     }
+
+    /** Image signature incl. WEBP, on a record head (≥12 bytes when available). */
+    private fun isImageStart(head: ByteArray): Boolean {
+        if (isImage(head)) return true
+        return head.size >= 12 &&
+            head[0] == 0x52.toByte() && head[1] == 0x49.toByte() &&
+            head[2] == 0x46.toByte() && head[3] == 0x46.toByte() &&
+            head[8] == 0x57.toByte() && head[9] == 0x45.toByte() &&
+            head[10] == 0x42.toByte() && head[11] == 0x50.toByte()
+    }
+
+    /** Below this extracted-text length a MOBI may be an image comic. */
+    private const val IMAGE_TEXT_LIMIT = 2000
+
+    /** Minimum `<img recindex>` references for image classification. */
+    private const val MIN_IMAGE_REFS = 10
+
+    /**
+     * `<img … recindex="N">` references, in document order. The
+     * real 封神榜 HTML carries one malformed `<\x00img …>` tag (a
+     * NUL byte after the `<`), so the pattern tolerates whitespace
+     * and NULs after the opening bracket.
+     */
+    private val IMG_RECINDEX_REGEX =
+        Regex("""<[\s\x00]*img\b[^>]*?recindex\s*=\s*"(\d+)"""", RegexOption.IGNORE_CASE)
 }
