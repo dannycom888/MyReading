@@ -64,6 +64,18 @@ import kotlin.math.min
  * which read as a hang). renderPage also consults the decoded-page
  * cache before decoding, so a curl/button turn to a pre-decoded
  * neighbour no longer decodes it a second time.
+ *
+ * v1.0.17 (diagnostics): the open path records what it observes
+ * into an [OpenDiagnostic] — entry lookup, cache hit/miss, live
+ * enumeration, provider page count, first-page bytes and decode.
+ * An open failure (provider creation, or the first page failing
+ * to decode before anything has rendered) appends the full
+ * record to 打开失败日志.txt (data/OpenFailureLog) and shows a
+ * dialog with the failing stage + exception instead of the bare
+ * toast: three releases of folder-book fixes were aimed by
+ * inference because this funnel used to swallow the exception,
+ * and this release exists to make the app report the truth.
+ * Nothing else changed.
  */
 class ImageReaderActivity : BaseActivity() {
 
@@ -77,13 +89,20 @@ class ImageReaderActivity : BaseActivity() {
     }
 
     /** Image MOBI: pages are PalmDB records of the whole file bytes. */
-    private class MobiProvider(data: ByteArray, records: List<Int>) : ImagePageProvider {
+    private class MobiProvider(
+        data: ByteArray,
+        records: List<Int>,
+        private val diag: com.dannycom888.myreading.model.OpenDiagnostic? = null,
+    ) : ImagePageProvider {
         private val db = MobiParser.palmDb(data)
         private val records = records.filter { it in db.recordOffsets.indices }
         override val pageCount: Int get() = records.size
-        override fun loadPage(page: Int, targetW: Int): Bitmap =
-            decodeSampled(db.record(records[page]), targetW)
+        override fun loadPage(page: Int, targetW: Int): Bitmap {
+            val rec = db.record(records[page])
+            diag?.notePageBytes(rec.size)
+            return decodeSampled(rec, targetW)
                 ?: throw IllegalStateException("undecodable MOBI page")
+        }
     }
 
     /** BUKA: pages served by offset/size over the random-access source. */
@@ -91,11 +110,15 @@ class ImageReaderActivity : BaseActivity() {
         private val pfd: ParcelFileDescriptor,
         private val source: ZipByteSource,
         private val book: com.dannycom888.myreading.model.BukaBook,
+        private val diag: com.dannycom888.myreading.model.OpenDiagnostic? = null,
     ) : ImagePageProvider {
         override val pageCount: Int get() = book.pages.size
-        override fun loadPage(page: Int, targetW: Int): Bitmap =
-            decodeSampled(BukaParser.pageBytes(source, book.pages[page]), targetW)
+        override fun loadPage(page: Int, targetW: Int): Bitmap {
+            val bytes = BukaParser.pageBytes(source, book.pages[page])
+            diag?.notePageBytes(bytes.size)
+            return decodeSampled(bytes, targetW)
                 ?: throw IllegalStateException("undecodable BUKA page")
+        }
 
         override fun close() {
             try {
@@ -115,11 +138,13 @@ class ImageReaderActivity : BaseActivity() {
         private val pfd: ParcelFileDescriptor,
         private val source: ZipByteSource,
         private val entries: List<String>,
+        private val diag: com.dannycom888.myreading.model.OpenDiagnostic? = null,
     ) : ImagePageProvider {
         override val pageCount: Int get() = entries.size
         override fun loadPage(page: Int, targetW: Int): Bitmap {
             val bytes = com.dannycom888.myreading.model.EpubParser.entryBytes(source, entries[page])
                 ?: throw IllegalStateException("cannot read EPUB page")
+            diag?.notePageBytes(bytes.size)
             return decodeSampled(bytes, targetW)
                 ?: throw IllegalStateException("undecodable EPUB page")
         }
@@ -137,8 +162,16 @@ class ImageReaderActivity : BaseActivity() {
     private class PsdProvider(
         private val pfd: ParcelFileDescriptor,
         source: ZipByteSource,
+        diag: com.dannycom888.myreading.model.OpenDiagnostic? = null,
     ) : ImagePageProvider {
         private val img = com.dannycom888.myreading.model.PsdParser.parse(source, MAX_PAGE_DIMENSION)
+
+        init {
+            // The composite IS the page source (there is no byte
+            // array to count): record its dimensions as the
+            // page-source observation.
+            diag?.note("bytes", "composite ${img.width}x${img.height} px")
+        }
         override val pageCount: Int get() = 1
         override fun loadPage(page: Int, targetW: Int): Bitmap {
             val bmp = Bitmap.createBitmap(
@@ -171,11 +204,44 @@ class ImageReaderActivity : BaseActivity() {
     private class FolderProvider(
         private val resolver: android.content.ContentResolver,
         private val childUris: List<Uri>,
+        private val diag: com.dannycom888.myreading.model.OpenDiagnostic? = null,
     ) : ImagePageProvider {
         override val pageCount: Int get() = childUris.size
-        override fun loadPage(page: Int, targetW: Int): Bitmap =
-            decodeSampledStream({ resolver.openInputStream(childUris[page]) }, targetW)
-                ?: throw IllegalStateException("undecodable page image")
+        override fun loadPage(page: Int, targetW: Int): Bitmap {
+            // v1.0.17 diagnostics: count the bytes the page's
+            // streams actually deliver (bounds pass + decode pass)
+            // so the open record can say how much was read before
+            // a decode failed — 0 means the stream never opened.
+            var counted = 0L
+            val bmp = decodeSampledStream(
+                {
+                    resolver.openInputStream(childUris[page])?.let { raw ->
+                        CountingInputStream(raw) { n -> counted += n }
+                    }
+                },
+                targetW,
+            )
+            diag?.notePageBytes(counted.toInt())
+            return bmp ?: throw IllegalStateException("undecodable page image")
+        }
+    }
+
+    /** Pass-through stream that reports how many bytes were read. */
+    private class CountingInputStream(
+        input: java.io.InputStream,
+        private val onCount: (Int) -> Unit,
+    ) : java.io.FilterInputStream(input) {
+        override fun read(): Int {
+            val r = super.read()
+            if (r >= 0) onCount(1)
+            return r
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) onCount(n)
+            return n
+        }
     }
 
     private lateinit var store: Store
@@ -201,6 +267,13 @@ class ImageReaderActivity : BaseActivity() {
     private var pageCount = 0
     private var page = 0
 
+    // Open diagnostics (v1.0.17): one record per open. The
+    // first-render gate decides whether a page-load failure is an
+    // OPEN failure (log + dialog) or a mid-book page failure (the
+    // old toast + last-good-page fallback).
+    private var openDiag: com.dannycom888.myreading.model.OpenDiagnostic? = null
+    private var firstRenderPending = true
+
     private val matrix = Matrix()
     private var fitScale = 1f
     private var zoom = 1f // relative to fit
@@ -224,18 +297,43 @@ class ImageReaderActivity : BaseActivity() {
         val pageCache = com.dannycom888.myreading.data.ImagePageCache(filesDir)
         // The library entry carries the cache key (size/lastModified).
         val entry = store.books.firstOrNull { it.uriString == bookUri }
+        // Open diagnostics (v1.0.17): stage markers from here to
+        // the first rendered page. A failure anywhere in that span
+        // is written out in full (OpenFailureLog) and summarised in
+        // a dialog — the exception itself, not another inference.
+        val diag = com.dannycom888.myreading.model.OpenDiagnostic(
+            kind = kind,
+            bookUri = bookUri,
+            title = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
+                ?: entry?.title ?: "",
+            appVersion = try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            } catch (t: Throwable) {
+                "?"
+            },
+        )
+        openDiag = diag
+        if (entry != null) {
+            diag.note("entry", "found size=${entry.size} lastModified=${entry.lastModified}")
+        } else {
+            diag.note("entry", "missing from library index")
+        }
         thread {
             var created: ImagePageProvider? = null
-            var openError: String? = null
+            var failureLogAt: String? = null
             try {
                 created = when (kind) {
                     KIND_MOBI -> {
+                        diag.note("records", "count=${mobiRecords?.size ?: 0}")
+                        diag.begin("read")
                         val data = contentResolver.openInputStream(Uri.parse(bookUri))
                             ?.use { it.readBytes() }
                             ?: throw IllegalStateException("cannot open mobi")
-                        MobiProvider(data, mobiRecords ?: emptyList())
+                        diag.note("read", "bytes=${data.size}")
+                        MobiProvider(data, mobiRecords ?: emptyList(), diag)
                     }
                     KIND_BUKA -> {
+                        diag.begin("descriptor")
                         val pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
                             ?: throw IllegalStateException("no descriptor for buka")
                         val channel = FileInputStream(pfd.fileDescriptor).channel
@@ -244,71 +342,111 @@ class ImageReaderActivity : BaseActivity() {
                         // this exact book version was parsed before;
                         // a miss parses (sampled validation, or the
                         // one-time FFD8 scan) and stores the table.
-                        val book = entry?.let {
+                        diag.begin("cache")
+                        val cached = entry?.let {
                             pageCache.buka(bookUri, it.size, it.lastModified)
-                        } ?: BukaParser.parse(source).also { parsed ->
-                            if (entry != null) {
-                                pageCache.putBuka(bookUri, entry.size, entry.lastModified, parsed)
+                        }
+                        val book = if (cached != null) {
+                            diag.note("cache", "hit pages=${cached.pages.size}")
+                            cached
+                        } else {
+                            diag.note(
+                                "cache",
+                                if (entry == null) "skipped (no library entry)" else "miss",
+                            )
+                            diag.begin("parse")
+                            BukaParser.parse(source).also { parsed ->
+                                diag.note("parse", "pages=${parsed.pages.size}")
+                                if (entry != null) {
+                                    pageCache.putBuka(
+                                        bookUri, entry.size, entry.lastModified, parsed
+                                    )
+                                }
                             }
                         }
-                        BukaProvider(pfd, source, book)
+                        BukaProvider(pfd, source, book, diag)
                     }
                     KIND_EPUB -> {
+                        diag.note("entries", "count=${epubEntries?.size ?: 0}")
+                        diag.begin("descriptor")
                         val pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
                             ?: throw IllegalStateException("no descriptor for epub")
                         val channel = FileInputStream(pfd.fileDescriptor).channel
-                        EpubProvider(pfd, ChannelZipSource(channel), epubEntries ?: emptyList())
+                        EpubProvider(pfd, ChannelZipSource(channel), epubEntries ?: emptyList(), diag)
                     }
                     KIND_FOLDER -> {
                         // Child list from the persisted table when
                         // present; a miss lists the directory once
                         // (TreeDocs) and stores the result.
-                        val childUris = entry?.let {
+                        diag.begin("cache")
+                        val cachedChildren = entry?.let {
                             pageCache.folderChildren(bookUri, it.size, it.lastModified)
-                        } ?: com.dannycom888.myreading.data.TreeDocs
-                            .listImageChildren(this, Uri.parse(bookUri))
-                            .map { it.toString() }
-                            .also { listed ->
-                                if (entry != null) {
-                                    pageCache.putFolderChildren(
-                                        bookUri, entry.size, entry.lastModified, listed
-                                    )
-                                }
+                        }
+                        val childUris = if (cachedChildren != null) {
+                            diag.note("cache", "hit children=${cachedChildren.size}")
+                            cachedChildren
+                        } else {
+                            diag.note(
+                                "cache",
+                                if (entry == null) "skipped (no library entry)" else "miss",
+                            )
+                            diag.begin("enumerate")
+                            val listed = com.dannycom888.myreading.data.TreeDocs
+                                .listImageChildren(this, Uri.parse(bookUri))
+                                .map { it.toString() }
+                            diag.note(
+                                "enumerate",
+                                "children=${listed.size} first=${listed.firstOrNull() ?: "-"}",
+                            )
+                            if (entry != null) {
+                                pageCache.putFolderChildren(
+                                    bookUri, entry.size, entry.lastModified, listed
+                                )
                             }
-                        FolderProvider(contentResolver, childUris.map { Uri.parse(it) })
+                            listed
+                        }
+                        FolderProvider(
+                            contentResolver, childUris.map { Uri.parse(it) }, diag
+                        )
                     }
                     KIND_PSD -> {
+                        diag.begin("parse")
                         val pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
                             ?: throw IllegalStateException("no descriptor for psd")
                         val channel = FileInputStream(pfd.fileDescriptor).channel
-                        PsdProvider(pfd, ChannelZipSource(channel))
+                        PsdProvider(pfd, ChannelZipSource(channel), diag)
                     }
                     else -> throw IllegalStateException("unknown image book kind")
                 }
+                diag.begin("provider")
                 if (created.pageCount <= 0) throw IllegalStateException("no pages")
+                diag.note("provider", "pages=${created.pageCount}")
             } catch (t: Throwable) {
                 // Throwable, not Exception — the PDF reader's rule:
                 // an Error on this thread must still land on the
                 // visible failure path, never a silent black screen.
-                // A parser's own message wins when it has one (the
-                // PSD 没有合成图 case must say exactly that).
-                openError = t.message?.takeIf { it.isNotBlank() }
+                // v1.0.17: the failure is recorded with its stage
+                // and written to the log file HERE (background
+                // thread) before the dialog shows it on the UI
+                // thread — the record carries the exception's own
+                // class/message/stack (a parser's own message, e.g.
+                // the PSD 没有合成图 case, is part of it).
+                diag.fail(t)
                 try {
                     created?.close()
                 } catch (ignored: Throwable) {
                     // Nothing left to guard.
                 }
                 created = null
+                failureLogAt = com.dannycom888.myreading.data.OpenFailureLog
+                    .append(this, filesDir, diag.formatFull())
             }
             val ready = created
-            val failureMessage = openError
+            val logAt = failureLogAt
             runOnUiThread {
                 if (ready == null) {
-                    Toast.makeText(
-                        this, failureMessage ?: getString(R.string.load_fail),
-                        Toast.LENGTH_LONG
-                    ).show()
-                    finish()
+                    hideLoading()
+                    showOpenFailureDialog(diag, logAt)
                     return@runOnUiThread
                 }
                 provider = ready
@@ -476,18 +614,45 @@ class ImageReaderActivity : BaseActivity() {
             return
         }
         val targetW = min(image.width.coerceAtLeast(1) * 2, 1800)
+        // v1.0.17: the open's first page load is part of the
+        // diagnostic record — its byte count is noted inside the
+        // provider, its decode outcome here. A failure before
+        // anything has rendered is an OPEN failure (log + dialog);
+        // a later page's failure keeps the toast + fallback below.
+        val diag = openDiag
+        val firstAttempt = diag != null && firstRenderPending
+        if (firstAttempt) diag?.begin("decode")
         thread {
+            var loadError: Throwable? = null
             val bmp = try {
                 p.loadPage(target, targetW)
             } catch (t: Throwable) {
+                loadError = t
                 null
             }
+            var failureLogAt: String? = null
+            if (bmp != null) {
+                if (firstAttempt) diag?.note("decode", "${bmp.width}x${bmp.height}")
+            } else if (firstAttempt && diag != null) {
+                diag.fail(
+                    loadError
+                        ?: IllegalStateException("undecodable first page")
+                )
+                failureLogAt = com.dannycom888.myreading.data.OpenFailureLog
+                    .append(this, filesDir, diag.formatFull())
+            }
+            val logAt = failureLogAt
             runOnUiThread {
                 if (bmp != null) {
                     applyPageBitmap(target, bmp, gen)
                 } else {
                     if (isFinishing || isDestroyed || gen != renderGen) return@runOnUiThread
                     hideLoading()
+                    if (firstAttempt && lastGoodPage < 0 && diag != null) {
+                        firstRenderPending = false
+                        showOpenFailureDialog(diag, logAt)
+                        return@runOnUiThread
+                    }
                     Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
                     if (lastGoodPage >= 0 && lastGoodPage != page) {
                         page = lastGoodPage
@@ -501,6 +666,7 @@ class ImageReaderActivity : BaseActivity() {
     /** Put a decoded page on screen (UI thread, still-current gen only). */
     private fun applyPageBitmap(target: Int, bmp: Bitmap, gen: Int) {
         if (isFinishing || isDestroyed || gen != renderGen) return
+        firstRenderPending = false // something rendered: the open succeeded
         hideLoading()
         image.setImageBitmap(bmp)
         resetMatrix(bmp.width, bmp.height)
@@ -514,6 +680,41 @@ class ImageReaderActivity : BaseActivity() {
 
     private fun hideLoading() {
         if (::loadingView.isInitialized) loadingView.visibility = View.GONE
+    }
+
+    /**
+     * The v1.0.17 open-failure surface: a dialog with the short
+     * diagnostic (failing stage + exception class + message) and
+     * the path of the full record, instead of the bare
+     * 「这本书打开失败」 toast — the user can screenshot it, and
+     * the log file carries the rest. Dismissing (or cancelling)
+     * leaves the reader, exactly as the old toast+finish did. If
+     * the dialog itself cannot show, fall back to the old
+     * behaviour so the reader never strands on a black screen.
+     */
+    private fun showOpenFailureDialog(
+        diag: com.dannycom888.myreading.model.OpenDiagnostic,
+        logAt: String?,
+    ) {
+        if (isFinishing || isDestroyed) {
+            finish()
+            return
+        }
+        val msg = StringBuilder(diag.formatShort())
+        if (logAt != null) {
+            msg.append("\n\n").append(getString(R.string.open_diag_log_line, logAt))
+        }
+        try {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.open_diag_title)
+                .setMessage(msg.toString())
+                .setPositiveButton(R.string.ok) { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show()
+        } catch (t: Throwable) {
+            Toast.makeText(this, diag.formatShort(), Toast.LENGTH_LONG).show()
+            finish()
+        }
     }
 
     private fun resetMatrix(bmpW: Int, bmpH: Int) {

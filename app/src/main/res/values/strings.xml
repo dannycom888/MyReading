@@ -95,6 +95,8 @@
     <string name="speak_no_voice">该语言没有可用的语音。请先到系统「设置 → 文字转语音 → 安装语音数据」里下载这个语言的语音，再回来发音。</string>
     <string name="load_fail">这本书打开失败</string>
     <string name="loading_book">正在打开…</string>
+    <string name="open_diag_title">打开失败详情</string>
+    <string name="open_diag_log_line">完整记录在：%1$s</string>
     <string name="drm_protected">这本书有加密保护，打不开</string>
     <string name="comic_umd_unsupported">漫画版 UMD 暂不支持</string>
     <string name="no_readable_text">这本书没有可读的文字内容</string>
