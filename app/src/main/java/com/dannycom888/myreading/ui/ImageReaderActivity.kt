@@ -5,11 +5,18 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -17,6 +24,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -39,8 +47,9 @@ import kotlin.math.min
 
 /**
  * Image-page reader (v1.0.13) for the books that are pictures, not
- * text: image-mode MOBI comics, BUKA packages, and folders of page
- * images. The shell is the PDF reader's — same matrix zoom/pan
+ * text: image-mode MOBI comics, BUKA packages, folders of page
+ * images, PSD composites, and (v1.0.14) image-dominant EPUBs. The
+ * shell is the PDF reader's — same matrix zoom/pan
  * (zoom is a hard requirement: the user rejected Moon+'s MOBI
  * comic rendering precisely because it cannot zoom), same
  * [PdfNav] tap zones including the centre-tap bar toggle, same
@@ -89,6 +98,33 @@ class ImageReaderActivity : BaseActivity() {
         }
     }
 
+    /**
+     * Image EPUB (v1.0.14): pages are archive entries, inflated on
+     * demand through the EPUB zip random-access machinery — a
+     * comic's hundreds of page images are never materialised whole.
+     */
+    private class EpubProvider(
+        private val pfd: ParcelFileDescriptor,
+        private val source: ZipByteSource,
+        private val entries: List<String>,
+    ) : ImagePageProvider {
+        override val pageCount: Int get() = entries.size
+        override fun loadPage(page: Int, targetW: Int): Bitmap {
+            val bytes = com.dannycom888.myreading.model.EpubParser.entryBytes(source, entries[page])
+                ?: throw IllegalStateException("cannot read EPUB page")
+            return decodeSampled(bytes, targetW)
+                ?: throw IllegalStateException("undecodable EPUB page")
+        }
+
+        override fun close() {
+            try {
+                pfd.close()
+            } catch (t: Throwable) {
+                // Already gone.
+            }
+        }
+    }
+
     /** PSD: the merged composite is the book's single page. */
     private class PsdProvider(
         private val pfd: ParcelFileDescriptor,
@@ -117,11 +153,12 @@ class ImageReaderActivity : BaseActivity() {
     /** Folder of images: the directory's image files, natural order. */
     private class FolderProvider(context: Context, dirUri: Uri) : ImagePageProvider {
         private val resolver = context.contentResolver
+        // TreeDocs.listImageChildren: scanner directory URIs are
+        // tree-form — fromTreeUri, never fromSingleUri (v1.0.14 fix;
+        // the fromSingleUri handle's listFiles() threw by design and
+        // every folder-of-images book failed to open in v1.0.13).
         private val files: List<DocumentFile> =
-            (DocumentFile.fromSingleUri(context, dirUri)?.listFiles()?.toList()
-                ?: emptyList())
-                .filter { it.isFile && ImageBooks.isImageFile(it.name ?: "") }
-                .sortedWith(compareBy(ImageBooks.NATURAL_ORDER) { it.name ?: "" })
+            com.dannycom888.myreading.data.TreeDocs.listImageChildren(context, dirUri)
 
         override val pageCount: Int get() = files.size
         override fun loadPage(page: Int, targetW: Int): Bitmap {
@@ -135,10 +172,19 @@ class ImageReaderActivity : BaseActivity() {
     private lateinit var store: Store
     private lateinit var bookmarkExport: BookmarkExportHelper
     private lateinit var image: ImageView
+    private lateinit var curlView: PageCurlView
     private lateinit var statusView: TextView
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
     private var barsVisible = true
+
+    // Page-curl support (v1.0.14): decoded page bitmaps kept for
+    // the current page ±1 so the curl's snapshot/render calls are
+    // instant; neighbours are pre-decoded after every page change.
+    private val decodedCache = LinkedHashMap<Int, Bitmap>()
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var lastTapAtMs = 0L
+    private var pendingTap: Runnable? = null
 
     private var bookUri: String = ""
     private var provider: ImagePageProvider? = null
@@ -164,6 +210,7 @@ class ImageReaderActivity : BaseActivity() {
         buildUi()
         val kind = intent.getStringExtra(EXTRA_KIND).orEmpty()
         val mobiRecords = intent.getIntArrayExtra(EXTRA_PAGE_RECORDS)?.toList()
+        val epubEntries = intent.getStringArrayExtra(EXTRA_PAGE_ENTRIES)?.toList()
         thread {
             var created: ImagePageProvider? = null
             var openError: String? = null
@@ -180,6 +227,12 @@ class ImageReaderActivity : BaseActivity() {
                             ?: throw IllegalStateException("no descriptor for buka")
                         val channel = FileInputStream(pfd.fileDescriptor).channel
                         BukaProvider(pfd, ChannelZipSource(channel))
+                    }
+                    KIND_EPUB -> {
+                        val pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
+                            ?: throw IllegalStateException("no descriptor for epub")
+                        val channel = FileInputStream(pfd.fileDescriptor).channel
+                        EpubProvider(pfd, ChannelZipSource(channel), epubEntries ?: emptyList())
                     }
                     KIND_FOLDER -> FolderProvider(this, Uri.parse(bookUri))
                     KIND_PSD -> {
@@ -238,11 +291,35 @@ class ImageReaderActivity : BaseActivity() {
             setBackgroundColor(Color.BLACK)
         }
         image = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
             scaleType = ImageView.ScaleType.MATRIX
             setOnTouchListener { _, ev -> onImageTouch(ev) }
+        }
+        // Simulated page curl (v1.0.14): an overlay the size of the
+        // page area, visible only at fit scale with a book open —
+        // there it owns the touches (drag/flick = curl turn, taps
+        // via the host). Zoomed, it hides and the plain image touch
+        // path (pinch/pan/double-tap) rules exactly as before; a
+        // pinch that STARTS at fit scale escapes into that path via
+        // PageCurlView's multi-touch escape.
+        curlView = PageCurlView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            host = imageCurlHost
+            multiTouchEscape = { ev -> onPinchTouch(ev) }
+            backTint = 0xFF232323.toInt()
+            visibility = View.GONE
+        }
+        val pageFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            setBackgroundColor(Color.BLACK)
+            addView(image)
+            addView(curlView)
         }
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -270,7 +347,7 @@ class ImageReaderActivity : BaseActivity() {
             )
         })
         root.addView(topBar)
-        root.addView(image)
+        root.addView(pageFrame)
         statusView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setBackgroundColor(0xFF333333.toInt())
@@ -339,6 +416,9 @@ class ImageReaderActivity : BaseActivity() {
                     lastGoodPage = target
                     updateStatus()
                     saveProgress()
+                    cacheDecodedPage(target, bmp)
+                    predecodeNeighbors(target)
+                    updateCurlVisibility()
                 } else {
                     Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
                     if (lastGoodPage >= 0 && lastGoodPage != page) {
@@ -379,6 +459,203 @@ class ImageReaderActivity : BaseActivity() {
         val target = PdfNav.turnTarget(page, dir, pageCount) ?: return
         page = target
         renderPage()
+    }
+
+    // ------------------------------------------------------------ page curl
+
+    /**
+     * The curl overlay owns touches only at fit scale with a book
+     * open; zoomed (or still loading) the plain image touch path
+     * rules. Called at gesture/page boundaries, never mid-stream.
+     */
+    private fun updateCurlVisibility() {
+        if (!::curlView.isInitialized) return
+        val show = provider != null && zoom <= 1.01f
+        curlView.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun pageTargetW(): Int = min(image.width.coerceAtLeast(1) * 2, 1800)
+
+    /** Keep [bmp] for curl snapshots; only the ±1 window is held. */
+    private fun cacheDecodedPage(p: Int, bmp: Bitmap) {
+        decodedCache[p] = bmp
+        val it = decodedCache.keys.iterator()
+        while (it.hasNext()) {
+            if (kotlin.math.abs(it.next() - p) > 1) it.remove()
+        }
+    }
+
+    /** Decode the neighbouring pages off-thread so a curl turn is instant. */
+    private fun predecodeNeighbors(around: Int) {
+        val p = provider ?: return
+        val targetW = pageTargetW()
+        for (n in intArrayOf(around - 1, around + 1)) {
+            if (n !in 0 until pageCount || decodedCache.containsKey(n)) continue
+            thread {
+                val bmp = try {
+                    p.loadPage(n, targetW)
+                } catch (t: Throwable) {
+                    null
+                }
+                if (bmp != null) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && provider === p) {
+                            if (kotlin.math.abs(n - page) <= 1) decodedCache[n] = bmp
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Synchronous decode for a curl target the pre-decode missed. */
+    private fun decodePageBlocking(p: Int): Bitmap? {
+        val prov = provider ?: return null
+        if (p !in 0 until pageCount) return null
+        val bmp = try {
+            prov.loadPage(p, pageTargetW())
+        } catch (t: Throwable) {
+            null
+        }
+        if (bmp != null) cacheDecodedPage(p, bmp)
+        return bmp
+    }
+
+    /**
+     * A page bitmap composed onto the page area exactly as the fit
+     * transform shows it (black letterbox) — the curl view warps
+     * view-sized bitmaps, and the compositions it receives are
+     * fresh bitmaps it may recycle.
+     */
+    private fun composePageBitmap(src: Bitmap): Bitmap? {
+        val vw = curlView.width
+        val vh = curlView.height
+        if (vw <= 0 || vh <= 0 || src.width <= 0 || src.height <= 0) return null
+        return try {
+            val out = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            canvas.drawColor(Color.BLACK)
+            val s = min(vw.toFloat() / src.width, vh.toFloat() / src.height)
+            val dw = src.width * s
+            val dh = src.height * s
+            canvas.drawBitmap(
+                src, null,
+                RectF((vw - dw) / 2f, (vh - dh) / 2f, (vw + dw) / 2f, (vh + dh) / 2f),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+            out
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private val imageCurlHost = object : PageCurlView.Host {
+        override fun canTurn(dir: Int): Boolean =
+            provider != null && page + dir in 0 until pageCount
+
+        override fun peekTargetPage(dir: Int): Pair<Int, Int>? =
+            if (canTurn(dir)) Pair(0, page + dir) else null
+
+        override fun snapshotCurrentPage(): Bitmap? {
+            val bmp = (image.drawable as? BitmapDrawable)?.bitmap ?: return null
+            return composePageBitmap(bmp)
+        }
+
+        override fun renderPage(chapter: Int, page: Int): Bitmap? {
+            val decoded = decodedCache[page] ?: decodePageBlocking(page) ?: return null
+            return composePageBitmap(decoded)
+        }
+
+        override fun commitTurn(target: Pair<Int, Int>) {
+            page = target.second
+            renderPage()
+        }
+
+        override fun onCenterTap() = toggleBars()
+
+        override fun onTap(x: Float, y: Float): Boolean {
+            handleImageTap(x, y)
+            return true
+        }
+
+        override fun onLongPressSelect(x: Float, y: Float) {
+            // Image pages have no text to select; a still press is
+            // simply swallowed, as the old GestureDetector path did.
+        }
+    }
+
+    /**
+     * Tap disambiguation for the curl overlay: a single tap turns
+     * (or toggles the bars) only once a second tap is ruled out —
+     * a double tap zooms instead, the behaviour the pre-curl
+     * GestureDetector path had. The delay is the standard 300 ms
+     * double-tap window.
+     */
+    private fun handleImageTap(x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastTapAtMs <= DOUBLE_TAP_WINDOW_MS) {
+            cancelPendingTap()
+            lastTapAtMs = 0L
+            doubleTapZoom(x, y)
+        } else {
+            lastTapAtMs = now
+            val action = Runnable {
+                pendingTap = null
+                performImageTap(x, y)
+            }
+            pendingTap = action
+            uiHandler.postDelayed(action, DOUBLE_TAP_WINDOW_MS)
+        }
+    }
+
+    private fun cancelPendingTap() {
+        pendingTap?.let { uiHandler.removeCallbacks(it) }
+        pendingTap = null
+    }
+
+    private fun performImageTap(x: Float, y: Float) {
+        if (provider == null || curlView.visibility != View.VISIBLE) return
+        if (curlView.isBusy()) return // a newer gesture owns the page
+        when (PdfNav.tapZone(x, image.width)) {
+            -1 -> curlView.tapTurnAnimated(-1)
+            1 -> curlView.tapTurnAnimated(1)
+            else -> toggleBars()
+        }
+    }
+
+    /** Double-tap at fit scale: zoom to the tap point (or back). */
+    private fun doubleTapZoom(x: Float, y: Float) {
+        if (zoom > 1.01f) {
+            image.drawable?.let { resetMatrix(it.intrinsicWidth, it.intrinsicHeight) }
+        } else {
+            zoom = 2.2f
+            applyZoom(x, y, 2.2f)
+        }
+        updateCurlVisibility()
+    }
+
+    /**
+     * The pinch stream handed over by the curl view's multi-touch
+     * escape: scale + (once zoomed) one-finger pan, nothing else —
+     * no tap zones and no swipe turns from a pinch's remains.
+     */
+    private fun onPinchTouch(ev: MotionEvent): Boolean {
+        cancelPendingTap()
+        scaleDetector.onTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                lastTouchX = ev.x; lastTouchY = ev.y
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (zoom > 1.01f && ev.pointerCount == 1 && !scaleDetector.isInProgress) {
+                    matrix.postTranslate(ev.x - lastTouchX, ev.y - lastTouchY)
+                    image.imageMatrix = matrix
+                }
+                lastTouchX = ev.x; lastTouchY = ev.y
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> updateCurlVisibility()
+        }
+        return true
     }
 
     /** Centre-tap bar toggle — identical contract to the PDF reader. */
@@ -467,6 +744,9 @@ class ImageReaderActivity : BaseActivity() {
                     )
                     if (dir != 0) turnPage(dir)
                 }
+                // A pinch or double-tap may have landed back at fit
+                // scale: the curl overlay returns (or stays hidden).
+                updateCurlVisibility()
             }
         }
         return true
@@ -565,6 +845,7 @@ class ImageReaderActivity : BaseActivity() {
 
     override fun onDestroy() {
         renderGen++ // in-flight decodes must not touch a dead view
+        cancelPendingTap()
         try {
             provider?.close()
         } catch (t: Throwable) {
@@ -576,14 +857,19 @@ class ImageReaderActivity : BaseActivity() {
     companion object {
         const val EXTRA_KIND = "image_kind"
         const val EXTRA_PAGE_RECORDS = "image_page_records"
+        const val EXTRA_PAGE_ENTRIES = "image_page_entries"
         const val EXTRA_TITLE = "image_title"
         const val KIND_MOBI = "mobi"
         const val KIND_BUKA = "buka"
         const val KIND_FOLDER = "folder"
         const val KIND_PSD = "psd"
+        const val KIND_EPUB = "epub"
 
         /** PSD composites decode capped at this on either axis. */
         private const val MAX_PAGE_DIMENSION = 2048
+
+        /** Single/double tap disambiguation window for curl taps. */
+        private const val DOUBLE_TAP_WINDOW_MS = 300L
 
         /** Bounds pass, then a sampled decode toward [targetW] px wide. */
         private fun decodeSampled(bytes: ByteArray, targetW: Int): Bitmap? {

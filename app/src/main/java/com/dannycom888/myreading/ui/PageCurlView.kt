@@ -66,6 +66,16 @@ class PageCurlView(context: Context) : View(context) {
         fun onCenterTap()
 
         /**
+         * A tap at (x, y) in this view's coordinates (v1.0.14).
+         * Return true to take the tap over completely — no curl
+         * turn, no [onCenterTap]. The image reader uses this to
+         * disambiguate single vs double taps itself (its double-tap
+         * zooms, which a plain tap-turn would pre-empt). Default
+         * false: the classic zones apply (the text reader).
+         */
+        fun onTap(x: Float, y: Float): Boolean = false
+
+        /**
          * A still long-press on the page (v1.0.8): the visible page
          * here is a bitmap, so the host drops into text-selection
          * mode (plain text page) and the curl view hides. Carries
@@ -81,6 +91,24 @@ class PageCurlView(context: Context) : View(context) {
 
     /** Colour of the turning page's back (the theme's paper colour). */
     var backTint: Int = 0xFFF6F0DB.toInt()
+
+    /**
+     * Multi-touch escape (v1.0.14, image reader pinch zoom): when
+     * set, a second finger landing hands the REST of the gesture
+     * stream to this handler (any pending/dragging curl turn is
+     * settled first). Null — the text reader — keeps the classic
+     * single-finger-only behaviour.
+     */
+    var multiTouchEscape: ((MotionEvent) -> Boolean)? = null
+
+    /** True while the stream is forwarded to [multiTouchEscape]. */
+    private var escaped = false
+
+    /**
+     * Programmatic tap turn (v1.0.14): a host that took taps over
+     * via [Host.onTap] calls this once a tap is confirmed single.
+     */
+    fun tapTurnAnimated(d: Int) = tapTurn(d)
 
     private enum class State { IDLE, PENDING, DRAGGING, DEAD, ANIMATING }
 
@@ -126,7 +154,35 @@ class PageCurlView(context: Context) : View(context) {
     // ------------------------------------------------------------ gesture
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (escaped) {
+            // The stream belongs to the multi-touch escape handler
+            // (pinch zoom) until the last finger lifts.
+            val handled = multiTouchEscape?.invoke(event) ?: true
+            if (event.actionMasked == MotionEvent.ACTION_UP ||
+                event.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                escaped = false
+                state = State.IDLE
+            }
+            return handled
+        }
         when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val escape = multiTouchEscape
+                if (escape != null && state != State.ANIMATING) {
+                    // A second finger: settle the curl side (a live
+                    // drag springs back via cleanup) and hand the
+                    // stream over. Mid-ANIMATION pinches are simply
+                    // ignored — the turn lands within ~0.5 s.
+                    removeCallbacks(longPressRunnable)
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    if (state == State.DRAGGING) cleanup()
+                    escaped = true
+                    return escape.invoke(event)
+                }
+                return true
+            }
             MotionEvent.ACTION_DOWN -> {
                 if (state == State.ANIMATING) finishAnimationNow()
                 downX = event.x
@@ -174,6 +230,9 @@ class PageCurlView(context: Context) : View(context) {
                         )
                         if (flick != 0) {
                             flickTurn(flick, event.x, event.y)
+                        } else if (host?.onTap(downX, downY) == true) {
+                            // Host took the tap (image reader's
+                            // single/double-tap disambiguation).
                         } else {
                             val third = width / 3f
                             when {

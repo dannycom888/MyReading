@@ -127,7 +127,59 @@ object EpubParser {
 
     fun parse(epubBytes: ByteArray): EpubBook = parse(ByteArrayZipSource(epubBytes))
 
-    fun parse(source: ZipByteSource): EpubBook {
+    fun parse(source: ZipByteSource): EpubBook = parseWalk(source).book
+
+    /** Result of [parseBook]: a normal text book, or an image book. */
+    sealed class EpubResult {
+        data class Text(val book: EpubBook) : EpubResult()
+        data class Image(
+            val title: String,
+            val author: String,
+            /** Archive entry paths of the pages, in reading order. */
+            val pageEntries: List<String>,
+            val coverBytes: ByteArray?,
+        ) : EpubResult()
+    }
+
+    /** [parseBook] on raw bytes (tests, small files). */
+    fun parseBook(epubBytes: ByteArray): EpubResult = parseBook(ByteArrayZipSource(epubBytes))
+
+    /**
+     * Parse with image-book classification (v1.0.14), the EPUB twin
+     * of MobiParser.parseBook: an EPUB whose spine is image-dominant
+     * — at least [IMAGE_MIN_PAGES] page images referenced from spine
+     * documents, with the book's real text starved to captions
+     * (under [IMAGE_MAX_TEXT_PER_PAGE] chars per page image on
+     * average) — is an image book: its pages are the referenced
+     * images in document order, served lazily by the image reader.
+     * A 蔡志忠 comic EPUB that the text path opens as hundreds of
+     * caption chapters becomes a proper picture book; text EPUBs —
+     * illustrated ones included — are completely untouched ([parse]
+     * output for them is byte-identical, pinned by the regression
+     * tests).
+     */
+    fun parseBook(source: ZipByteSource): EpubResult {
+        val walk = parseWalk(source)
+        val pages = walk.imagePages
+        return if (pages.size >= IMAGE_MIN_PAGES &&
+            walk.realTextChars < pages.size * IMAGE_MAX_TEXT_PER_PAGE
+        ) {
+            EpubResult.Image(walk.book.title, walk.book.author, pages, walk.book.coverBytes)
+        } else {
+            EpubResult.Text(walk.book)
+        }
+    }
+
+    /** Everything [parseWalk] computes, kept whole for classification. */
+    private class SpineWalk(
+        val book: EpubBook,
+        /** Resolvable page-image entry paths, in spine document order. */
+        val imagePages: List<String>,
+        /** The book's real text total (placeholder bodies excluded). */
+        val realTextChars: Int,
+    )
+
+    private fun parseWalk(source: ZipByteSource): SpineWalk {
         val entries = EntryReader(source)
         val container = entries.read("META-INF/container.xml")?.let { String(it, Charsets.UTF_8) }
             ?: throw IllegalArgumentException("not an epub: no container.xml")
@@ -194,11 +246,23 @@ object EpubParser {
         val chapters = ArrayList<Chapter>()
         var chapterNo = 0
         var imageNo = 0
+        // Image-classification bookkeeping (v1.0.14): the page-image
+        // references of every spine document (only entries that
+        // actually exist in the archive count) and the book's real
+        // text total — the placeholder bodies the text path invents
+        // for image-only documents are our words, not the book's,
+        // and stay out of realTextChars.
+        val entryNames = entries.names()
+        val imagePages = ArrayList<String>()
+        var realTextChars = 0
         for (id in spineIds) {
             val href = manifest[id] ?: continue
-            val raw = entries.read(join(opfDir, href)) ?: continue
+            val docPath = join(opfDir, href)
+            val raw = entries.read(docPath) ?: continue
             val html = String(raw, Charsets.UTF_8)
             val text = htmlToText(html).trim()
+            realTextChars += text.length
+            imagePages.addAll(imageEntriesOf(html, docPath, entryNames))
             val imageOnly = text.isBlank() && IMAGE_TAG.containsMatchIn(html)
             if (text.isBlank() && !imageOnly) continue
             chapterNo++
@@ -217,7 +281,63 @@ object EpubParser {
             chapters.add(Chapter(name, realStart, sb.length))
         }
         if (chapters.isEmpty()) throw IllegalArgumentException("epub has no readable text")
-        return EpubBook(title, author, chapters, sb.toString(), coverBytes)
+        return SpineWalk(
+            EpubBook(title, author, chapters, sb.toString(), coverBytes),
+            imagePages, realTextChars,
+        )
+    }
+
+    /**
+     * The page images one spine document references — <img src> and
+     * SVG <image href|xlink:href> — resolved against the document's
+     * own path and kept only when the target entry exists in the
+     * archive (a dangling reference is not a page). Document order
+     * is preserved.
+     */
+    private fun imageEntriesOf(
+        html: String,
+        docPath: String,
+        entryNames: Set<String>,
+    ): List<String> {
+        val docDir = docPath.substringBeforeLast('/', "")
+        val out = ArrayList<String>()
+        for (m in IMG_REF_REGEX.findAll(html)) {
+            val resolved = join(docDir, m.groupValues[1].substringBefore('#'))
+            if (resolved in entryNames) out.add(resolved)
+        }
+        return out
+    }
+
+    /**
+     * Bytes of one archive entry for image-page serving (v1.0.14):
+     * inflated on demand, with no parse cache and no retention
+     * accounting — a comic's hundreds of page images are read one
+     * at a time as the reader turns and must not pile up against
+     * the parse caps. Null when the entry is missing/unreadable.
+     */
+    fun entryBytes(source: ZipByteSource, name: String): ByteArray? =
+        try {
+            EntryReader(source).readDirect(name)
+        } catch (t: Throwable) {
+            null
+        }
+
+    /**
+     * Cover for an image EPUB (v1.0.14): its first page image, for
+     * books that classify as image books but carry no OPF cover of
+     * their own. Null for text books and on any failure.
+     */
+    fun extractImageBookCover(source: ZipByteSource): ByteArray? {
+        return try {
+            when (val result = parseBook(source)) {
+                is EpubResult.Image ->
+                    result.pageEntries.firstOrNull()?.let { entryBytes(source, it) }
+                        ?: result.coverBytes
+                is EpubResult.Text -> null
+            }
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     /** Author only (OPF dc:creator) — cheap path for the shelf placeholder. */
@@ -359,6 +479,28 @@ object EpubParser {
     private val IMAGE_TAG = Regex("""<(img|image)\b""", RegexOption.IGNORE_CASE)
 
     /**
+     * A page-image reference with its target: <img … src="…"> or
+     * SVG <image … href="…"> / <image … xlink:href="…">, attributes
+     * in any order (v1.0.14, image-book classification).
+     */
+    private val IMG_REF_REGEX = Regex(
+        """<(?:img\b[^>]*?\bsrc|image\b[^>]*?(?:xlink:href|href))\s*=\s*"([^"]+)"""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** Minimum page images for an EPUB to count as an image book. */
+    private const val IMAGE_MIN_PAGES = 10
+
+    /**
+     * Starvation ratio for image classification: an image book's
+     * real text averages less than this per page image — captions
+     * and file names, not prose. (The 蔡志忠 comic reference case:
+     * ~15 chars of caption per page across ~891 pages; an
+     * illustrated text book averages orders of magnitude more.)
+     */
+    private const val IMAGE_MAX_TEXT_PER_PAGE = 50
+
+    /**
      * Body of a placeholder chapter for an image-only spine document:
      * the text reader cannot draw the picture, but the page exists,
      * in spine order, and says why it is (nearly) empty — in both UI
@@ -479,6 +621,19 @@ object EpubParser {
             }
             cache[name] = data
             return data
+        }
+
+        /**
+         * Inflate one entry WITHOUT the parse cache / retention
+         * accounting (v1.0.14, image-page serving): page images of
+         * an image EPUB are read one at a time as the reader turns,
+         * and a long comic must not exhaust [MAX_TOTAL_BYTES] and
+         * start failing its later pages.
+         */
+        fun readDirect(name: String): ByteArray? {
+            legacy?.let { return it[name] }
+            val info = directory?.get(name) ?: return null
+            return inflateEntry(source, info)
         }
     }
 

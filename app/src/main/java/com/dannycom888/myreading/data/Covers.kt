@@ -215,7 +215,14 @@ object Covers {
         // "bk3d1": the v1.0.11 3D book + reflection composite;
         // "bk3d1tpl": the same composite over the title+author
         // placeholder of a template-suppressed book.
-        val token = if (template) "bk3d1tpl" else "bk3d1"
+        // IMAGES books get an "i2" lineage bump (v1.0.14): before
+        // the fromTreeUri fix, their composites were built over the
+        // generated PLACEHOLDER (the real first-image cover never
+        // loaded), and loadShelfBook serves the cached composite
+        // before loadCover ever runs — without the bump the stale
+        // placeholder composite would shadow the real cover forever.
+        val base = if (template) "bk3d1tpl" else "bk3d1"
+        val token = if (book.format == BookFormat.IMAGES) base + "i2" else base
         val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size + "|" + token)
         return File(File(context.cacheDir, "covers"), "$key.png")
     }
@@ -417,6 +424,13 @@ object Covers {
                     val cover = fromSource
                         ?: readBookBytes(context, uri)?.let { EpubParser.extractCover(it) }
                     if (cover != null) decodeBytesCapped(cover)?.let { return it }
+                    // v1.0.14: an image EPUB without an OPF cover
+                    // uses its first page image as the cover (the
+                    // image-book rule), via the descriptor source.
+                    val pageCover = withEpubSource(context, uri) {
+                        EpubParser.extractImageBookCover(it)
+                    }
+                    if (pageCover != null) decodeBytesCapped(pageCover)?.let { return it }
                 } catch (t: Throwable) {
                     // fall through: no real cover
                 }
@@ -493,18 +507,10 @@ object Covers {
                 try {
                     // Cover = the folder's first image in natural
                     // filename order (same order the reader uses).
-                    val dir = androidx.documentfile.provider.DocumentFile
-                        .fromSingleUri(context, uri)
-                    val first = dir?.listFiles()
-                        ?.filter {
-                            it.isFile && com.dannycom888.myreading.model.ImageBooks
-                                .isImageFile(it.name ?: "")
-                        }
-                        ?.minWithOrNull(
-                            compareBy(
-                                com.dannycom888.myreading.model.ImageBooks.NATURAL_ORDER
-                            ) { it.name ?: "" }
-                        )
+                    // TreeDocs.listImageChildren: scanner directory
+                    // URIs are tree-form — fromTreeUri, never
+                    // fromSingleUri (v1.0.14 fix; see TreeDocs).
+                    val first = TreeDocs.listImageChildren(context, uri).firstOrNull()
                     if (first != null) {
                         val bytes = context.contentResolver.openInputStream(first.uri)
                             ?.use { readCapped(it, MAX_IMAGE_COVER_BYTES) }

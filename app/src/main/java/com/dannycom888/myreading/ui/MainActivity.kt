@@ -71,6 +71,9 @@ class MainActivity : BaseActivity() {
     /** Content rows only (no fillers); [shelfRows] adds the fillers. */
     private var shelfBaseRows: List<ShelfRow> = emptyList()
     private var fillerCount = 0
+
+    /** Root-grid board-only filler CELLS (v1.0.14; multiple of 3). */
+    private var gridFillerCells = 0
     private val pool = Executors.newFixedThreadPool(3)
 
     /**
@@ -196,17 +199,24 @@ class MainActivity : BaseActivity() {
 
         grid = GridView(this).apply {
             numColumns = 3
-            horizontalSpacing = dp(10)
-            verticalSpacing = dp(12)
+            // v1.0.14: no grid spacing — the shelf board now lives
+            // INSIDE each cell (see ShelfAdapter.buildCell), so
+            // boards are part of the scrolling content and can never
+            // detach from their tiles the way the v1.0.13 fixed
+            // background boards did (书包不会随着书架移动). Zero
+            // spacing lets the per-cell board strips meet into one
+            // continuous plank per row.
+            horizontalSpacing = 0
+            verticalSpacing = 0
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            // v1.0.13: the root wall carries shelf boards at the
-            // grid's row pitch, so empty rows below the folders
-            // still read as a complete bookcase (MIRROR in X for
-            // the grain, REPEAT in Y so boards never flip).
-            background = BitmapDrawable(resources, ShelfArt.rootWallBitmap(this@MainActivity)).apply {
-                setTileModeXY(Shader.TileMode.MIRROR, Shader.TileMode.REPEAT)
+            // Plain wood wall only; the boards moved into the cells.
+            background = BitmapDrawable(resources, ShelfArt.wallBitmap(this@MainActivity)).apply {
+                setTileModeXY(Shader.TileMode.MIRROR, Shader.TileMode.MIRROR)
             }
             adapter = ShelfAdapter()
+            // Keep the empty-board filler cells matched to the
+            // visible height, like the in-folder shelf's fillers.
+            viewTreeObserver.addOnGlobalLayoutListener { updateGridFillers() }
             setOnItemClickListener { _, _, pos, _ ->
                 when (val item = items.getOrNull(pos)) {
                     is ShelfItem.Folder -> {
@@ -405,6 +415,7 @@ class MainActivity : BaseActivity() {
             shelfRows = emptyList()
             shelfBaseRows = emptyList()
             fillerCount = 0
+            gridFillerCells = 0
             try {
                 (grid.adapter as? ShelfAdapter)?.notifyDataSetChanged()
                 (shelfList.adapter as? ShelfRowAdapter)?.notifyDataSetChanged()
@@ -431,6 +442,7 @@ class MainActivity : BaseActivity() {
             shelfBaseRows = emptyList()
             shelfRows = emptyList()
             fillerCount = 0
+            gridFillerCells = 0
         } else {
             // v1.0.13: a child folder whose only content is its own
             // folder-of-images entry collapses into a BOOK (first-
@@ -461,6 +473,7 @@ class MainActivity : BaseActivity() {
             shelfBaseRows = items.chunked(3).map { ShelfRow.TilesRow(it) }
             shelfRows = shelfBaseRows
             fillerCount = 0
+            gridFillerCells = 0
         }
         (grid.adapter as ShelfAdapter).notifyDataSetChanged()
         (shelfList.adapter as ShelfRowAdapter).notifyDataSetChanged()
@@ -468,8 +481,48 @@ class MainActivity : BaseActivity() {
         if (shelfList.visibility == View.VISIBLE) {
             shelfList.post { updateFillerRows() }
         }
+        if (grid.visibility == View.VISIBLE) {
+            grid.post { updateGridFillers() }
+        }
         if (items.isEmpty() && store.settings.rootUri.isNotEmpty() && searchQuery.isEmpty()) {
             Toast.makeText(this, R.string.empty_folder, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Root-grid empty-board fillers (v1.0.14): the grid twin of
+     * [updateFillerRows]. Board-only CELLS (in whole rows of 3) pad
+     * the root shelf until the content reaches the grid's visible
+     * height, so a short root still shows a complete bookcase — and
+     * because the fillers are real adapter items, their boards
+     * scroll with the content like every other row's. Root browsing
+     * only: search results never grow fake shelves.
+     */
+    private fun updateGridFillers() {
+        try {
+            if (!::grid.isInitialized) return
+            if (grid.visibility != View.VISIBLE) return
+            if (searchQuery.isNotEmpty() || currentFolder.isNotEmpty()) {
+                if (gridFillerCells != 0) {
+                    gridFillerCells = 0
+                    (grid.adapter as? ShelfAdapter)?.notifyDataSetChanged()
+                }
+                return
+            }
+            val viewport = grid.height
+            if (viewport <= 0) return
+            val rowPx = dp(202).coerceAtLeast(1)
+            val contentRows = (items.size + 2) / 3
+            val contentPx = contentRows * rowPx + grid.paddingTop + grid.paddingBottom
+            val neededRows = if (contentPx >= viewport) 0
+            else (viewport - contentPx + rowPx - 1) / rowPx
+            val neededCells = neededRows * 3
+            if (neededCells != gridFillerCells) {
+                gridFillerCells = neededCells
+                (grid.adapter as? ShelfAdapter)?.notifyDataSetChanged()
+            }
+        } catch (t: Throwable) {
+            // Fillers are decoration; never let them break the shelf.
         }
     }
 
@@ -842,22 +895,30 @@ class MainActivity : BaseActivity() {
     }
 
     private inner class ShelfAdapter : BaseAdapter() {
-        override fun getCount(): Int = items.size
-        override fun getItem(pos: Int): Any = items[pos]
+        // Count includes the board-only filler cells appended at
+        // the root (v1.0.14): positions >= items.size are fillers.
+        override fun getCount(): Int = items.size + gridFillerCells
+        override fun getItem(pos: Int): Any = items.getOrNull(pos) ?: ""
         override fun getItemId(pos: Int): Long = pos.toLong()
 
         override fun getView(pos: Int, convertView: View?, parent: ViewGroup?): View {
             val cell = (convertView as? LinearLayout) ?: buildCell()
+            val item = items.getOrNull(pos)
+            if (item == null) {
+                bindFiller(cell)
+                return cell
+            }
             try {
-                bind(cell, items[pos])
+                bind(cell, item)
             } catch (t: Throwable) {
                 // Last-resort cell: title only, no image work at all.
                 try {
-                    (cell.getChildAt(0) as ImageView).setImageBitmap(null)
-                    (cell.getChildAt(1) as TextView).text =
-                        (items.getOrNull(pos) as? ShelfItem.Book)?.book?.title
-                            ?: (items.getOrNull(pos) as? ShelfItem.Folder)?.name ?: ""
-                    (cell.getChildAt(2) as TextView).text = ""
+                    val content = cell.getChildAt(0) as LinearLayout
+                    (content.getChildAt(0) as ImageView).setImageBitmap(null)
+                    (content.getChildAt(1) as TextView).text =
+                        (item as? ShelfItem.Book)?.book?.title
+                            ?: (item as? ShelfItem.Folder)?.name ?: ""
+                    (content.getChildAt(2) as TextView).text = ""
                 } catch (ignored: Throwable) {
                     // Stay alive no matter what.
                 }
@@ -865,10 +926,25 @@ class MainActivity : BaseActivity() {
             return cell
         }
 
+        /** A board-only filler cell: empty stand space + the board. */
+        private fun bindFiller(cell: LinearLayout) {
+            try {
+                val content = cell.getChildAt(0) as LinearLayout
+                val image = content.getChildAt(0) as ImageView
+                image.tag = null
+                image.setImageBitmap(null)
+                (content.getChildAt(1) as TextView).text = ""
+                (content.getChildAt(2) as TextView).text = ""
+            } catch (ignored: Throwable) {
+                // Stay alive no matter what.
+            }
+        }
+
         private fun bind(cell: LinearLayout, item: ShelfItem) {
-            val image = cell.getChildAt(0) as ImageView
-            val label = cell.getChildAt(1) as TextView
-            val sub = cell.getChildAt(2) as TextView
+            val content = cell.getChildAt(0) as LinearLayout
+            val image = content.getChildAt(0) as ImageView
+            val label = content.getChildAt(1) as TextView
+            val sub = content.getChildAt(2) as TextView
             when (item) {
                 is ShelfItem.Folder -> {
                     image.tag = null
@@ -895,30 +971,61 @@ class MainActivity : BaseActivity() {
             }
         }
 
+        /**
+         * One root-grid cell (v1.0.14): a 202dp pitch made of the
+         * tile content (171dp: cover/bag + labels, TOP-aligned so
+         * tile tops share one line), a 10dp gap, and the 21dp shelf
+         * board as the cell's own bottom strip. The board is part
+         * of the cell — i.e. of the scrolling content — so it can
+         * never detach from its tiles (the v1.0.13 fixed-background
+         * boards could, and did). With zero grid spacing the three
+         * strips of a row meet into one continuous plank.
+         */
         private fun buildCell(): LinearLayout {
             val cell = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
                 layoutParams = AbsListView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(190)
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(202)
                 )
-                setPadding(dp(4), dp(6), dp(4), dp(4))
             }
-            cell.addView(ImageView(this@MainActivity).apply {
+            val content = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(171)
+                )
+                setPadding(dp(4), dp(6), dp(4), 0)
+            }
+            content.addView(ImageView(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(84), dp(118))
                 scaleType = ImageView.ScaleType.CENTER_CROP
             })
-            cell.addView(TextView(this@MainActivity).apply {
+            content.addView(TextView(this@MainActivity).apply {
                 setTextColor(Color.WHITE)
                 textSize = 13f
                 maxLines = 2
                 gravity = Gravity.CENTER
                 setShadowLayer(3f, 0f, 1f, Color.BLACK)
             })
-            cell.addView(TextView(this@MainActivity).apply {
+            content.addView(TextView(this@MainActivity).apply {
                 setTextColor(0xFFFFCC80.toInt())
                 textSize = 11f
                 gravity = Gravity.CENTER
+            })
+            cell.addView(content)
+            cell.addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(10)
+                )
+                isClickable = false
+            })
+            cell.addView(ImageView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(21)
+                )
+                scaleType = ImageView.ScaleType.FIT_XY
+                setImageBitmap(ShelfArt.boardBitmap())
+                isClickable = false
             })
             return cell
         }
@@ -1023,7 +1130,15 @@ class MainActivity : BaseActivity() {
             }
             val strip = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.BOTTOM
+                // TOP-aligned tiles (v1.0.14): bag/book tops sit on
+                // one line in every row. The old BOTTOM anchoring
+                // floated each tile by its total content height, so
+                // a folder with a one-line name sat lower than one
+                // with a two-line name — the user's 书包高低不一.
+                // Labels flow below the image; the strip's fixed
+                // height is the row height, fitted to the tallest
+                // tile (book composite, 192dp).
+                gravity = Gravity.TOP
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(200)
                 )
@@ -1032,7 +1147,7 @@ class MainActivity : BaseActivity() {
             repeat(3) {
                 val slot = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                     layoutParams = LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
                     )
@@ -1040,10 +1155,10 @@ class MainActivity : BaseActivity() {
                 slot.addView(ImageView(this@MainActivity).apply {
                     // v1.0.11: the bitmap is the 3D book + its
                     // reflection in one (Covers.loadShelfBook);
-                    // FIT_CENTER keeps the whole composite visible,
-                    // bottom-anchored so every reflection in the row
-                    // ends on the same line. Folder tiles reuse the
-                    // same view with the bag bitmap + labels below.
+                    // FIT_CENTER keeps the whole composite visible.
+                    // The slot is top-anchored (v1.0.14) so tile
+                    // tops align across the row. Folder tiles reuse
+                    // the same view with the bag bitmap + labels below.
                     layoutParams = LinearLayout.LayoutParams(dp(126), dp(192))
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 })
