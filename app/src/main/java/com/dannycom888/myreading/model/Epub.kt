@@ -277,7 +277,7 @@ object EpubParser {
             val realStart = sb.length
             sb.append(body)
             val name = ncxTitles[href] ?: ncxTitles[href.substringAfterLast('/')]
-                ?: if (imageOnly) "图片页 $imageNo" else defaultChapterName(text, chapterNo)
+                ?: if (imageOnly) "图片页 $imageNo" else defaultChapterName(html, text, chapterNo, title)
             chapters.add(Chapter(name, realStart, sb.length))
         }
         if (chapters.isEmpty()) throw IllegalArgumentException("epub has no readable text")
@@ -392,10 +392,66 @@ object EpubParser {
         return coverHref?.let { entries.read(join(opfDir, it.substringBefore('#'))) }
     }
 
-    private fun defaultChapterName(text: String, no: Int): String {
+    /**
+     * Name for a spine document the NCX does not title. The chain,
+     * in order (v1.0.19 steps 2–3; step 1 is the pre-v1.0.19 rule,
+     * kept first so every chapter it names keeps its name):
+     *
+     * 1. The flattened text's first line, when it is a recognised
+     *    chapter heading (第X章 / Chapter N / …).
+     * 2. The document's own in-body title: heading elements
+     *    (h1–h3) and standalone bold lead-in paragraphs — the
+     *    DocBook XSL spelling of a structural title, e.g. the
+     *    `<p><strong>Table of Contents</strong></p>` header of a
+     *    generated contents page — in document order.
+     * 3. The document's HTML <title>, when it is not just the
+     *    book's title repeated.
+     * 4. 第N章.
+     *
+     * Steps 2–3 reject blank or over-long candidates and any
+     * candidate that merely repeats the book title (a title page's
+     * <h1>/<title> usually does exactly that, and naming the
+     * chapter after the book tells the reader nothing).
+     */
+    private fun defaultChapterName(html: String, text: String, no: Int, bookTitle: String): String {
         val firstLine = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-        return if (firstLine.length in 1..40 && ChapterSplitter.isHeading(firstLine)) firstLine
-        else "第${no}章"
+        if (firstLine.length in 1..40 && ChapterSplitter.isHeading(firstLine)) return firstLine
+        for (candidate in docTitleCandidates(html)) {
+            if (isUsableDocTitle(candidate, bookTitle)) return candidate
+        }
+        val headTitle = tagText(html, "title")
+        if (isUsableDocTitle(headTitle, bookTitle)) return headTitle
+        return "第${no}章"
+    }
+
+    /** A doc-title candidate: short, non-blank, not the book title. */
+    private fun isUsableDocTitle(candidate: String, bookTitle: String): Boolean {
+        if (candidate.length !in 1..40) return false
+        return !sameTitle(candidate, bookTitle)
+    }
+
+    /** Title equality up to whitespace runs and letter case. */
+    private fun sameTitle(a: String, b: String): Boolean =
+        a.replace(WS_RUN_REGEX, " ").trim()
+            .equals(b.replace(WS_RUN_REGEX, " ").trim(), ignoreCase = true)
+
+    /**
+     * The document's own title candidates in document order: the
+     * text of every h1–h3 element and of every paragraph whose
+     * entire content is one <strong>/<b> run (a bold lead-in used
+     * as a heading), tags stripped and whitespace collapsed.
+     */
+    private fun docTitleCandidates(html: String): List<String> {
+        val found = ArrayList<Pair<Int, String>>()
+        for (m in HEADING_ELEM_REGEX.findAll(html)) {
+            found.add(m.range.first to stripTags(m.groupValues[1]))
+        }
+        for (m in BOLD_PARA_REGEX.findAll(html)) {
+            found.add(m.range.first to stripTags(m.groupValues[1]))
+        }
+        return found.sortedBy { it.first }
+            .map { it.second.replace(WS_RUN_REGEX, " ").trim() }
+            .filter { it.isNotEmpty() }
     }
 
     fun htmlToText(html: String): String {
@@ -477,6 +533,24 @@ object EpubParser {
 
     /** Matches an <img> or SVG <image> reference inside a spine document. */
     private val IMAGE_TAG = Regex("""<(img|image)\b""", RegexOption.IGNORE_CASE)
+
+    /** An h1–h3 heading element and its content (v1.0.19, doc titles). */
+    private val HEADING_ELEM_REGEX = Regex(
+        """<(?:[A-Za-z_][\w.-]*:)?h[1-3]\b[^>]*>(.*?)</(?:[A-Za-z_][\w.-]*:)?h[1-3]>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+
+    /**
+     * A paragraph whose entire content is one bold run — the
+     * lead-in-as-heading spelling (v1.0.19, doc titles).
+     */
+    private val BOLD_PARA_REGEX = Regex(
+        """<p\b[^>]*>\s*<(?:strong|b)\b[^>]*>(.*?)</(?:strong|b)>\s*</p>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+
+    /** Whitespace runs, for title normalisation (v1.0.19). */
+    private val WS_RUN_REGEX = Regex("""\s+""")
 
     /**
      * A page-image reference with its target: <img … src="…"> or
