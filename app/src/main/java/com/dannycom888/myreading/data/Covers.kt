@@ -427,8 +427,35 @@ object Covers {
                     // v1.0.14: an image EPUB without an OPF cover
                     // uses its first page image as the cover (the
                     // image-book rule), via the descriptor source.
-                    val pageCover = withEpubSource(context, uri) {
-                        EpubParser.extractImageBookCover(it)
+                    // v1.0.15: same result as
+                    // EpubParser.extractImageBookCover, but the
+                    // classification goes through ImagePageCache —
+                    // a hit serves the first page entry directly, a
+                    // miss stores the entry list so neither covers
+                    // nor the reader re-walk the spine per open.
+                    val pageCache = ImagePageCache(context.filesDir)
+                    val pageCover = withEpubSource(context, uri) { src ->
+                        val cached = pageCache.epubImage(
+                            book.uriString, book.size, book.lastModified
+                        )
+                        if (cached != null) {
+                            cached.second.firstOrNull()
+                                ?.let { EpubParser.entryBytes(src, it) }
+                        } else {
+                            when (val result = EpubParser.parseBook(src)) {
+                                is EpubParser.EpubResult.Image -> {
+                                    pageCache.putEpubImage(
+                                        book.uriString, book.size,
+                                        book.lastModified, result.title,
+                                        result.pageEntries,
+                                    )
+                                    result.pageEntries.firstOrNull()
+                                        ?.let { EpubParser.entryBytes(src, it) }
+                                        ?: result.coverBytes
+                                }
+                                is EpubParser.EpubResult.Text -> null
+                            }
+                        }
                     }
                     if (pageCover != null) decodeBytesCapped(pageCover)?.let { return it }
                 } catch (t: Throwable) {
@@ -490,9 +517,21 @@ object Covers {
                     // is named for EPUB but is a generic fd source):
                     // the parser reads the header + directory only,
                     // then exactly the cover member's bytes — a
-                    // 58 MB comic costs a few KB of IO.
+                    // 58 MB comic costs a few KB of IO. v1.0.15: the
+                    // page table comes from ImagePageCache when this
+                    // book version was parsed before (by the reader
+                    // or an earlier cover load) — a shelf scroll no
+                    // longer re-pays the parse, or the FFD8 scan, per
+                    // BUKA book.
+                    val pageCache = ImagePageCache(context.filesDir)
                     val coverBytes = withEpubSource(context, uri) { src ->
-                        val buka = com.dannycom888.myreading.model.BukaParser.parse(src)
+                        val buka = pageCache.buka(book.uriString, book.size, book.lastModified)
+                            ?: com.dannycom888.myreading.model.BukaParser.parse(src)
+                                .also {
+                                    pageCache.putBuka(
+                                        book.uriString, book.size, book.lastModified, it
+                                    )
+                                }
                         val member = buka.cover ?: buka.pages.firstOrNull()
                         member?.let {
                             com.dannycom888.myreading.model.BukaParser.pageBytes(src, it)
@@ -507,12 +546,26 @@ object Covers {
                 try {
                     // Cover = the folder's first image in natural
                     // filename order (same order the reader uses).
-                    // TreeDocs.listImageChildren: scanner directory
+                    // v1.0.15: the child list comes from
+                    // ImagePageCache when present; a miss lists via
+                    // TreeDocs.listImageChildren (scanner directory
                     // URIs are tree-form — fromTreeUri, never
-                    // fromSingleUri (v1.0.14 fix; see TreeDocs).
-                    val first = TreeDocs.listImageChildren(context, uri).firstOrNull()
-                    if (first != null) {
-                        val bytes = context.contentResolver.openInputStream(first.uri)
+                    // fromSingleUri; v1.0.14 fix, see TreeDocs) and
+                    // stores the list for the reader and later covers.
+                    val pageCache = ImagePageCache(context.filesDir)
+                    val firstUri = pageCache
+                        .folderChildren(book.uriString, book.size, book.lastModified)
+                        ?.firstOrNull()
+                        ?: TreeDocs.listImageChildren(context, uri)
+                            .map { it.uri.toString() }
+                            .also {
+                                pageCache.putFolderChildren(
+                                    book.uriString, book.size, book.lastModified, it
+                                )
+                            }
+                            .firstOrNull()
+                    if (firstUri != null) {
+                        val bytes = context.contentResolver.openInputStream(Uri.parse(firstUri))
                             ?.use { readCapped(it, MAX_IMAGE_COVER_BYTES) }
                         if (bytes != null) decodeBytesCapped(bytes)?.let { return it }
                     }

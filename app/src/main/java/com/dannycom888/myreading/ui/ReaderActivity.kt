@@ -674,12 +674,38 @@ class ReaderActivity : BaseActivity() {
                         // image per spine document) — those hand off
                         // to the image reader below instead of opening
                         // as hundreds of caption-text chapters.
-                        when (val result = parseEpubBookDevice(uri, book)) {
-                            is EpubParser.EpubResult.Image -> epubImage = result
-                            is EpubParser.EpubResult.Text -> {
-                                fullText = result.book.fullText
-                                chapters = result.book.chapters
-                                if (result.book.title.isNotBlank()) bookTitle = result.book.title
+                        // v1.0.15: a book version already classified
+                        // as an image book (by an earlier open or a
+                        // cover load) hands off straight from the
+                        // persisted entry list — the spine walk is
+                        // paid once per book version, not per open.
+                        val pageCache =
+                            com.dannycom888.myreading.data.ImagePageCache(filesDir)
+                        val cachedImage = book?.let {
+                            pageCache.epubImage(it.uriString, it.size, it.lastModified)
+                        }
+                        if (cachedImage != null) {
+                            epubImage = EpubParser.EpubResult.Image(
+                                title = cachedImage.first,
+                                author = "",
+                                pageEntries = cachedImage.second,
+                                coverBytes = null,
+                            )
+                        } else {
+                            when (val result = parseEpubBookDevice(uri, book)) {
+                                is EpubParser.EpubResult.Image -> {
+                                    epubImage = result
+                                    pageCache.putEpubImage(
+                                        book.uriString, book.size,
+                                        book.lastModified, result.title,
+                                        result.pageEntries,
+                                    )
+                                }
+                                is EpubParser.EpubResult.Text -> {
+                                    fullText = result.book.fullText
+                                    chapters = result.book.chapters
+                                    if (result.book.title.isNotBlank()) bookTitle = result.book.title
+                                }
                             }
                         }
                     }

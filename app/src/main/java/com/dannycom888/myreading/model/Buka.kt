@@ -37,6 +37,17 @@ data class BukaBook(
  * a page too — acceptable degradation, never hit on the sample).
  * All reads go through [ZipByteSource.readRange]: the 58 MB file is
  * never loaded whole, and pages are served lazily by offset/size.
+ *
+ * v1.0.15 (open speed): directory offsets/sizes are read UNSIGNED
+ * (Long) — a member past 2 GiB used to sign-extend negative and
+ * reject the whole indexed parse into the full-file scan. And the
+ * signature validation samples large books (first page, every
+ * 16th, last page — ~15 reads instead of one per page, the 95%
+ * rule applied to the sample) because each positional read is a
+ * documents-provider round trip on device. Small books are still
+ * validated exhaustively. The resulting page table is identical
+ * either way; consumers persist it (data/ImagePageCache) so the
+ * parse — sampled or scan — runs once per book version.
  */
 object BukaParser {
 
@@ -60,22 +71,27 @@ object BukaParser {
             if (String(head, 0, 5, Charsets.US_ASCII) != MAGIC) return null
             val titleBytes = readUntilNul(source, TITLE_OFFSET, 512)
             val title = titleBytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
-            val dirLen = u32le(head, DIRLEN_OFFSET).toLong()
+            val dirLen = u32leUnsigned(head, DIRLEN_OFFSET)
             val dataStart = DIRLEN_OFFSET + dirLen
             if (dirLen < 8 || dataStart > MAX_DIR_BYTES || dataStart > source.size) return null
             val dir = source.readRange(FIRST_RECORD_OFFSET.toLong(), (dataStart - FIRST_RECORD_OFFSET).toInt())
             val records = ArrayList<Triple<String, Long, Int>>()
             var p = 0
             while (p + 8 <= dir.size) {
-                val offset = u32le(dir, p).toLong()
-                val size = u32le(dir, p + 4)
+                // Unsigned reads: a member at offset ≥ 2 GiB must
+                // not sign-extend into a negative offset (that used
+                // to reject the whole parse into the scan fallback).
+                val offset = u32leUnsigned(dir, p)
+                val size = u32leUnsigned(dir, p + 4)
                 var nameEnd = p + 8
                 while (nameEnd < dir.size && dir[nameEnd] != 0.toByte()) nameEnd++
                 if (nameEnd >= dir.size) return null
                 val name = String(dir, p + 8, nameEnd - (p + 8), Charsets.UTF_8)
                 if (name.isEmpty() || !name.all { it.code in 0x20..0x7E || it.code > 0x7F }) return null
-                if (offset < 0 || size < 0 || offset + size > source.size) return null
-                records.add(Triple(name, offset, size))
+                // A member larger than Int.MAX_VALUE cannot be
+                // served as one page byte array; treat as corrupt.
+                if (size > Int.MAX_VALUE || offset + size > source.size) return null
+                records.add(Triple(name, offset, size.toInt()))
                 p = nameEnd + 1
             }
             if (records.isEmpty()) return null
@@ -83,14 +99,17 @@ object BukaParser {
                 .filter { ImageBooks.isImageFile(it.first) }
                 .map { BukaPage(it.second, it.third) }
             if (pages.isEmpty()) return null
-            // Validate: at least 95% of the page members must start
-            // with a real image signature.
+            // Validate: at least 95% of the checked page members
+            // must start with a real image signature. Large books
+            // are checked on a stride sample (v1.0.15) — one 12-byte
+            // read per page was ~200 provider round trips on device.
+            val sample = validationSample(pages.size)
             var valid = 0
-            for (page in pages) {
-                val sig = source.readRange(page.offset, 12)
+            for (idx in sample) {
+                val sig = source.readRange(pages[idx].offset, 12)
                 if (isImageStart(sig)) valid++
             }
-            if (valid * 20 < pages.size * 19) return null
+            if (valid * 20 < sample.size * 19) return null
             val cover = records.firstOrNull { it.first == "logo" }
                 ?.let { BukaPage(it.second, it.third) }
             BukaBook(title = title, cover = cover, pages = pages)
@@ -170,4 +189,32 @@ object BukaParser {
             ((b[off + 1].toInt() and 0xFF) shl 8) or
             ((b[off + 2].toInt() and 0xFF) shl 16) or
             ((b[off + 3].toInt() and 0xFF) shl 24)
+
+    /** [u32le] widened UNSIGNED: values ≥ 2^31 stay positive. */
+    private fun u32leUnsigned(b: ByteArray, off: Int): Long =
+        u32le(b, off).toLong() and 0xFFFFFFFFL
+
+    /** Books with at most this many pages are validated exhaustively. */
+    private const val VALIDATE_ALL_LIMIT = 20
+
+    /** Stride of the large-book validation sample. */
+    private const val VALIDATE_STRIDE = 16
+
+    /**
+     * Page indices whose signatures [parseIndexed] validates: every
+     * page for small books; for large ones the first page, every
+     * [VALIDATE_STRIDE]-th page and the last page (≈ count/16 + 2
+     * reads). The 95% rule is applied to this sample.
+     */
+    internal fun validationSample(count: Int): List<Int> {
+        if (count <= 0) return emptyList()
+        if (count <= VALIDATE_ALL_LIMIT) return (0 until count).toList()
+        val out = sortedSetOf(0, count - 1)
+        var i = VALIDATE_STRIDE
+        while (i < count - 1) {
+            out.add(i)
+            i += VALIDATE_STRIDE
+        }
+        return out.toList()
+    }
 }

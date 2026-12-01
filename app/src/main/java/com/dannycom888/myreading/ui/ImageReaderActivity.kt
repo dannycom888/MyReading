@@ -1,7 +1,6 @@
 package com.dannycom888.myreading.ui
 
 import android.app.AlertDialog
-import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -30,7 +29,6 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.documentfile.provider.DocumentFile
 import com.dannycom888.myreading.R
 import com.dannycom888.myreading.data.Bookmark
 import com.dannycom888.myreading.data.Progress
@@ -56,6 +54,16 @@ import kotlin.math.min
  * page label, and progress/bookmarks in the shared pdfPage fields.
  * Only the page source differs, behind [ImagePageProvider]:
  * pages are decoded lazily, downsampled toward the view width.
+ *
+ * v1.0.15 (open speed, perf/IMAGE_OPEN_PERF.md): the providers'
+ * page tables come from [ImagePageCache] — a BUKA parse, an EPUB
+ * image-entry list or a folder listing is paid once per book
+ * version, not per open — and a loading overlay covers the page
+ * area from the first frame until the first page lands (this shell
+ * previously sat on a plain black screen for the whole wait,
+ * which read as a hang). renderPage also consults the decoded-page
+ * cache before decoding, so a curl/button turn to a pre-decoded
+ * neighbour no longer decodes it a second time.
  */
 class ImageReaderActivity : BaseActivity() {
 
@@ -82,8 +90,8 @@ class ImageReaderActivity : BaseActivity() {
     private class BukaProvider(
         private val pfd: ParcelFileDescriptor,
         private val source: ZipByteSource,
+        private val book: com.dannycom888.myreading.model.BukaBook,
     ) : ImagePageProvider {
-        private val book = BukaParser.parse(source)
         override val pageCount: Int get() = book.pages.size
         override fun loadPage(page: Int, targetW: Int): Bitmap =
             decodeSampled(BukaParser.pageBytes(source, book.pages[page]), targetW)
@@ -150,29 +158,32 @@ class ImageReaderActivity : BaseActivity() {
         }
     }
 
-    /** Folder of images: the directory's image files, natural order. */
-    private class FolderProvider(context: Context, dirUri: Uri) : ImagePageProvider {
-        private val resolver = context.contentResolver
-        // TreeDocs.listImageChildren: scanner directory URIs are
-        // tree-form — fromTreeUri, never fromSingleUri (v1.0.14 fix;
-        // the fromSingleUri handle's listFiles() threw by design and
-        // every folder-of-images book failed to open in v1.0.13).
-        private val files: List<DocumentFile> =
-            com.dannycom888.myreading.data.TreeDocs.listImageChildren(context, dirUri)
-
-        override val pageCount: Int get() = files.size
-        override fun loadPage(page: Int, targetW: Int): Bitmap {
-            val bytes = resolver.openInputStream(files[page].uri)?.use { it.readBytes() }
-                ?: throw IllegalStateException("cannot open page image")
-            return decodeSampled(bytes, targetW)
+    /**
+     * Folder of images: the directory's image files in natural
+     * order, handed in as child URIs — from the persisted page
+     * table when it has them (v1.0.15), else from a fresh listing
+     * via TreeDocs.listImageChildren (scanner directory URIs are
+     * tree-form — fromTreeUri, never fromSingleUri; the v1.0.13
+     * fromSingleUri handle's listFiles() threw by design and every
+     * folder-of-images book failed to open). Pages decode straight
+     * from the content stream with sampling — no whole-page byte
+     * copy first.
+     */
+    private class FolderProvider(
+        private val resolver: android.content.ContentResolver,
+        private val childUris: List<Uri>,
+    ) : ImagePageProvider {
+        override val pageCount: Int get() = childUris.size
+        override fun loadPage(page: Int, targetW: Int): Bitmap =
+            decodeSampledStream({ resolver.openInputStream(childUris[page]) }, targetW)
                 ?: throw IllegalStateException("undecodable page image")
-        }
     }
 
     private lateinit var store: Store
     private lateinit var bookmarkExport: BookmarkExportHelper
     private lateinit var image: ImageView
     private lateinit var curlView: PageCurlView
+    private lateinit var loadingView: View
     private lateinit var statusView: TextView
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
@@ -211,6 +222,9 @@ class ImageReaderActivity : BaseActivity() {
         val kind = intent.getStringExtra(EXTRA_KIND).orEmpty()
         val mobiRecords = intent.getIntArrayExtra(EXTRA_PAGE_RECORDS)?.toList()
         val epubEntries = intent.getStringArrayExtra(EXTRA_PAGE_ENTRIES)?.toList()
+        val pageCache = com.dannycom888.myreading.data.ImagePageCache(filesDir)
+        // The library entry carries the cache key (size/lastModified).
+        val entry = store.books.firstOrNull { it.uriString == bookUri }
         thread {
             var created: ImagePageProvider? = null
             var openError: String? = null
@@ -226,7 +240,19 @@ class ImageReaderActivity : BaseActivity() {
                         val pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
                             ?: throw IllegalStateException("no descriptor for buka")
                         val channel = FileInputStream(pfd.fileDescriptor).channel
-                        BukaProvider(pfd, ChannelZipSource(channel))
+                        val source = ChannelZipSource(channel)
+                        // Page table from the persisted cache when
+                        // this exact book version was parsed before;
+                        // a miss parses (sampled validation, or the
+                        // one-time FFD8 scan) and stores the table.
+                        val book = entry?.let {
+                            pageCache.buka(bookUri, it.size, it.lastModified)
+                        } ?: BukaParser.parse(source).also { parsed ->
+                            if (entry != null) {
+                                pageCache.putBuka(bookUri, entry.size, entry.lastModified, parsed)
+                            }
+                        }
+                        BukaProvider(pfd, source, book)
                     }
                     KIND_EPUB -> {
                         val pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
@@ -234,7 +260,24 @@ class ImageReaderActivity : BaseActivity() {
                         val channel = FileInputStream(pfd.fileDescriptor).channel
                         EpubProvider(pfd, ChannelZipSource(channel), epubEntries ?: emptyList())
                     }
-                    KIND_FOLDER -> FolderProvider(this, Uri.parse(bookUri))
+                    KIND_FOLDER -> {
+                        // Child list from the persisted table when
+                        // present; a miss lists the directory once
+                        // (TreeDocs) and stores the result.
+                        val childUris = entry?.let {
+                            pageCache.folderChildren(bookUri, it.size, it.lastModified)
+                        } ?: com.dannycom888.myreading.data.TreeDocs
+                            .listImageChildren(this, Uri.parse(bookUri))
+                            .map { it.uri.toString() }
+                            .also { listed ->
+                                if (entry != null) {
+                                    pageCache.putFolderChildren(
+                                        bookUri, entry.size, entry.lastModified, listed
+                                    )
+                                }
+                            }
+                        FolderProvider(contentResolver, childUris.map { Uri.parse(it) })
+                    }
                     KIND_PSD -> {
                         val pfd = contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")
                             ?: throw IllegalStateException("no descriptor for psd")
@@ -313,6 +356,24 @@ class ImageReaderActivity : BaseActivity() {
             backTint = 0xFF232323.toInt()
             visibility = View.GONE
         }
+        // Loading indicator (v1.0.15): visible from the first frame,
+        // before any provider IO starts, hidden when the first page
+        // lands (or the open failure path ends the screen). The text
+        // reader has had this since v1.0.7; this shell sat on a
+        // plain black screen for the whole wait, which read as a
+        // hang (perf/IMAGE_OPEN_PERF.md).
+        loadingView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(android.widget.ProgressBar(this@ImageReaderActivity))
+            addView(TextView(this@ImageReaderActivity).apply {
+                setText(R.string.loading_book)
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(12), 0, 0)
+            })
+        }
         val pageFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
@@ -320,6 +381,12 @@ class ImageReaderActivity : BaseActivity() {
             setBackgroundColor(Color.BLACK)
             addView(image)
             addView(curlView)
+            addView(
+                loadingView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
         }
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -391,16 +458,24 @@ class ImageReaderActivity : BaseActivity() {
         }
 
     /**
-     * Decode the current page off the UI thread (a full comic page
-     * costs real time), then apply it if it is still the wanted
-     * page. A failed page falls back to the last good one with the
-     * failure toast — the PDF reader's contract.
+     * Show the current page. A page already decoded (the pre-decoded
+     * neighbours the curl turns to) applies immediately — v1.0.15:
+     * renderPage used to ignore [decodedCache] and pay a second
+     * full decode for exactly those pages. Anything else decodes
+     * off the UI thread (a full comic page costs real time) and
+     * applies if it is still the wanted page. A failed page falls
+     * back to the last good one with the failure toast — the PDF
+     * reader's contract.
      */
     private fun renderPage() {
         val p = provider ?: return
         if (page !in 0 until pageCount) return
         val gen = ++renderGen
         val target = page
+        decodedCache[target]?.let { cached ->
+            applyPageBitmap(target, cached, gen)
+            return
+        }
         val targetW = min(image.width.coerceAtLeast(1) * 2, 1800)
         thread {
             val bmp = try {
@@ -409,17 +484,11 @@ class ImageReaderActivity : BaseActivity() {
                 null
             }
             runOnUiThread {
-                if (isFinishing || isDestroyed || gen != renderGen) return@runOnUiThread
                 if (bmp != null) {
-                    image.setImageBitmap(bmp)
-                    resetMatrix(bmp.width, bmp.height)
-                    lastGoodPage = target
-                    updateStatus()
-                    saveProgress()
-                    cacheDecodedPage(target, bmp)
-                    predecodeNeighbors(target)
-                    updateCurlVisibility()
+                    applyPageBitmap(target, bmp, gen)
                 } else {
+                    if (isFinishing || isDestroyed || gen != renderGen) return@runOnUiThread
+                    hideLoading()
                     Toast.makeText(this, R.string.load_fail, Toast.LENGTH_LONG).show()
                     if (lastGoodPage >= 0 && lastGoodPage != page) {
                         page = lastGoodPage
@@ -428,6 +497,24 @@ class ImageReaderActivity : BaseActivity() {
                 }
             }
         }
+    }
+
+    /** Put a decoded page on screen (UI thread, still-current gen only). */
+    private fun applyPageBitmap(target: Int, bmp: Bitmap, gen: Int) {
+        if (isFinishing || isDestroyed || gen != renderGen) return
+        hideLoading()
+        image.setImageBitmap(bmp)
+        resetMatrix(bmp.width, bmp.height)
+        lastGoodPage = target
+        updateStatus()
+        saveProgress()
+        cacheDecodedPage(target, bmp)
+        predecodeNeighbors(target)
+        updateCurlVisibility()
+    }
+
+    private fun hideLoading() {
+        if (::loadingView.isInitialized) loadingView.visibility = View.GONE
     }
 
     private fun resetMatrix(bmpW: Int, bmpH: Int) {
@@ -881,6 +968,33 @@ class ImageReaderActivity : BaseActivity() {
                 inSampleSize = ImageBooks.sampleForWidth(bounds.outWidth, bounds.outHeight, targetW)
             }
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }
+
+        /**
+         * [decodeSampled] over a fresh stream per pass (v1.0.15,
+         * folder pages): the bounds pass and the sampled decode each
+         * open the page's stream — the page bytes are never copied
+         * whole into memory first.
+         */
+        private fun decodeSampledStream(
+            open: () -> java.io.InputStream?,
+            targetW: Int,
+        ): Bitmap? {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            val probed = try {
+                open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            } catch (t: Throwable) {
+                null
+            }
+            if (probed == null || bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = ImageBooks.sampleForWidth(bounds.outWidth, bounds.outHeight, targetW)
+            }
+            return try {
+                open()?.use { BitmapFactory.decodeStream(it, null, opts) }
+            } catch (t: Throwable) {
+                null
+            }
         }
     }
 }
