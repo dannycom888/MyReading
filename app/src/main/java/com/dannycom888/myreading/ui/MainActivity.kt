@@ -189,7 +189,9 @@ class MainActivity : BaseActivity() {
             horizontalSpacing = dp(10)
             verticalSpacing = dp(12)
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            background = BitmapDrawable(resources, woodBitmap())
+            background = BitmapDrawable(resources, ShelfArt.wallBitmap(this@MainActivity)).apply {
+                setTileModeXY(Shader.TileMode.MIRROR, Shader.TileMode.MIRROR)
+            }
             adapter = ShelfAdapter()
             setOnItemClickListener { _, _, pos, _ ->
                 when (val item = items.getOrNull(pos)) {
@@ -217,8 +219,8 @@ class MainActivity : BaseActivity() {
         shelfList = ListView(this).apply {
             divider = null
             dividerHeight = 0
-            background = BitmapDrawable(resources, ShelfArt.wallBitmap()).apply {
-                setTileModeXY(Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+            background = BitmapDrawable(resources, ShelfArt.wallBitmap(this@MainActivity)).apply {
+                setTileModeXY(Shader.TileMode.MIRROR, Shader.TileMode.MIRROR)
             }
             adapter = ShelfRowAdapter()
             visibility = View.GONE
@@ -232,28 +234,6 @@ class MainActivity : BaseActivity() {
         val shelf = currentFolder.isNotEmpty() && searchQuery.isEmpty()
         shelfList.visibility = if (shelf) View.VISIBLE else View.GONE
         grid.visibility = if (shelf) View.GONE else View.VISIBLE
-    }
-
-    /** Brown wooden-plank background, drawn in code (Moon+ shelf feel). */
-    private fun woodBitmap(): Bitmap {
-        val w = 512
-        val h = 512
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val c = Canvas(bmp)
-        c.drawColor(0xFF6D4C41.toInt())
-        val plank = Paint().apply { color = 0xFF5D4037.toInt() }
-        val grain = Paint().apply { color = 0x336D4C41.toInt(); strokeWidth = 2f }
-        var y = 0
-        while (y < h) {
-            c.drawRect(0f, y.toFloat(), w.toFloat(), (y + 4).toFloat(), plank)
-            y += 128
-        }
-        val rnd = java.util.Random(42)
-        repeat(60) {
-            val gy = rnd.nextFloat() * h
-            c.drawLine(0f, gy, w.toFloat(), gy + rnd.nextFloat() * 6 - 3, grain)
-        }
-        return bmp
     }
 
     private fun toggleSearch() {
@@ -377,11 +357,15 @@ class MainActivity : BaseActivity() {
             try {
                 var evicted = false
                 for (b in store.books) {
-                    if (coverMemCache.get(b.uriString)?.isReal == true &&
-                        TemplateCovers.isTemplateIfLoaded(TemplateCovers.identityOf(b))
-                    ) {
-                        coverMemCache.remove(b.uriString)
-                        evicted = true
+                    if (TemplateCovers.isTemplateIfLoaded(TemplateCovers.identityOf(b))) {
+                        // Both renderings: the flat cover and the
+                        // v1.0.11 3D composite.
+                        for (k in listOf(b.uriString, b.uriString + "|3d")) {
+                            if (coverMemCache.get(k)?.isReal == true) {
+                                coverMemCache.remove(k)
+                                evicted = true
+                            }
+                        }
                     }
                 }
                 if (evicted) refreshShelf()
@@ -728,9 +712,17 @@ class MainActivity : BaseActivity() {
      * Async cover load shared by both adapters: shows [placeholder]
      * immediately, swaps in the real cover when ready. Every step is
      * Throwable-guarded — a bad book degrades to its placeholder.
+     * [shelf] (v1.0.11) loads the 3D book + reflection composite
+     * instead of the flat cover, under its own memory-cache key so
+     * the two renderings never serve each other.
      */
-    private fun loadCoverInto(image: ImageView, book: BookEntry, placeholder: Bitmap?) {
-        val key = book.uriString
+    private fun loadCoverInto(
+        image: ImageView,
+        book: BookEntry,
+        placeholder: Bitmap?,
+        shelf: Boolean = false,
+    ) {
+        val key = if (shelf) book.uriString + "|3d" else book.uriString
         val cached = coverMemCache.get(key)
         if (cached?.bitmap != null) {
             // v1.0.8: never serve a cached REAL cover for a book now
@@ -753,7 +745,8 @@ class MainActivity : BaseActivity() {
         image.setImageBitmap(placeholder)
         pool.execute {
             val result = try {
-                Covers.loadCover(this@MainActivity, book)
+                if (shelf) Covers.loadShelfBook(this@MainActivity, book)
+                else Covers.loadCover(this@MainActivity, book)
             } catch (t: Throwable) {
                 null
             }
@@ -812,11 +805,19 @@ class MainActivity : BaseActivity() {
             when (item) {
                 is ShelfItem.Folder -> {
                     image.tag = null
-                    image.setImageBitmap(folderBitmap())
+                    // v1.0.11: folders are school bags with a
+                    // reflection (ShelfArt.bagBitmap carries both in
+                    // one bitmap); FIT_CENTER keeps the whole
+                    // bag + reflection visible, labels below it.
+                    image.scaleType = ImageView.ScaleType.FIT_CENTER
+                    image.setImageBitmap(ShelfArt.bagBitmap())
                     label.text = item.name
                     sub.text = getString(R.string.books_count, item.count)
                 }
                 is ShelfItem.Book -> {
+                    // Recycled folder cells are FIT_CENTER; covers
+                    // fill their box as before.
+                    image.scaleType = ImageView.ScaleType.CENTER_CROP
                     label.text = item.book.title
                     val p = store.progress[item.book.uriString]
                     sub.text = if (p != null && p.percent > 0.05) {
@@ -950,7 +951,7 @@ class MainActivity : BaseActivity() {
                         true
                     }
                     try {
-                        loadCoverInto(img, book, placeholderFor(book))
+                        loadCoverInto(img, book, placeholderFor(book), shelf = true)
                     } catch (t: Throwable) {
                         img.setImageBitmap(null)
                     }
@@ -971,9 +972,9 @@ class MainActivity : BaseActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.BOTTOM
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(176)
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(200)
                 )
-                setPadding(dp(10), dp(12), dp(10), 0)
+                setPadding(dp(10), dp(8), dp(10), 0)
             }
             repeat(3) {
                 val slot = FrameLayout(this@MainActivity).apply {
@@ -982,10 +983,14 @@ class MainActivity : BaseActivity() {
                     )
                 }
                 slot.addView(ImageView(this@MainActivity).apply {
-                    // Natural aspect (FIT_CENTER, no crop); the book's
-                    // bottom edge rests on the board below the strip.
+                    // v1.0.11: the bitmap is the 3D book + its
+                    // reflection in one (Covers.loadShelfBook);
+                    // FIT_CENTER keeps the whole composite visible,
+                    // bottom-anchored so every reflection in the row
+                    // ends on the same line. Books render ~20% larger
+                    // than v1.0.10's flat covers.
                     layoutParams = FrameLayout.LayoutParams(
-                        dp(104), dp(156),
+                        dp(126), dp(192),
                         Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                     )
                     scaleType = ImageView.ScaleType.FIT_CENTER
@@ -993,6 +998,16 @@ class MainActivity : BaseActivity() {
                 strip.addView(slot)
             }
             root.addView(strip)
+            // The gap the approved sample keeps between the
+            // reflection's bottom and the board below it
+            // (≈26/402 of the book's height): the reflection must
+            // never touch the board.
+            root.addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(10)
+                )
+                isClickable = false
+            })
             root.addView(ImageView(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(21)

@@ -143,6 +143,100 @@ object Covers {
     fun coverBitmap(context: Context, book: BookEntry): Bitmap? =
         loadCover(context, book).bitmap
 
+    /**
+     * The in-folder shelf rendering (v1.0.11): the book's cover —
+     * real or placeholder, via [loadCover] so the template-cover
+     * rules apply unchanged — composited into a 3D standing book
+     * with its reflection by [ShelfArt.bookBitmap]. The composite
+     * is disk-cached under its own suffixed key ("bk3d1") with the
+     * same identity (uri | lastModified | size) and invalidation
+     * rules as the flat covers; bump the token when the 3D
+     * rendering changes. Never throws: any failure degrades to the
+     * flat cover result.
+     */
+    fun loadShelfBook(context: Context, book: BookEntry): CoverResult {
+        try {
+            val identity = TemplateCovers.identityOf(book)
+            // Same lineage trick as the placeholder cache ("ph1" /
+            // "ph1tpl"): the composite's key token follows the
+            // book's CURRENT template state, so a book that joins a
+            // template group can never be served its old real-cover
+            // composite — it misses, rebuilds from the placeholder
+            // [loadCover] now returns, and the stale file is simply
+            // orphaned like the flat caches' stale entries.
+            val file = shelfCacheFile(context, book, TemplateCovers.isTemplate(context, identity))
+            if (file.exists()) {
+                val cached = decodeCompositeCapped(file)
+                if (cached != null) {
+                    return CoverResult(
+                        cached,
+                        isReal = !TemplateCovers.isTemplate(context, identity)
+                    )
+                }
+            }
+            val base = loadCover(context, book)
+            val flat = base.bitmap ?: return base
+            val composite = com.dannycom888.myreading.ui.ShelfArt.bookBitmap(flat)
+            if (composite !== flat) {
+                try {
+                    // loadCover may have just registered this cover
+                    // and flipped the book to template (base is then
+                    // the placeholder); file under the token that
+                    // matches the state loadCover settled on.
+                    val settled = shelfCacheFile(
+                        context, book, TemplateCovers.isTemplate(context, identity)
+                    )
+                    settled.parentFile?.mkdirs()
+                    FileOutputStream(settled).use {
+                        composite.compress(Bitmap.CompressFormat.PNG, 90, it)
+                    }
+                } catch (t: Throwable) {
+                    // Cache failure is fine; the bitmap is still returned.
+                }
+            }
+            return CoverResult(composite, base.isReal)
+        } catch (t: Throwable) {
+            return try {
+                loadCover(context, book)
+            } catch (t2: Throwable) {
+                CoverResult(null, isReal = false)
+            }
+        }
+    }
+
+    private fun shelfCacheFile(
+        context: Context,
+        book: BookEntry,
+        template: Boolean = false,
+    ): File {
+        // "bk3d1": the v1.0.11 3D book + reflection composite;
+        // "bk3d1tpl": the same composite over the title+author
+        // placeholder of a template-suppressed book.
+        val token = if (template) "bk3d1tpl" else "bk3d1"
+        val key = md5(book.uriString + "|" + book.lastModified + "|" + book.size + "|" + token)
+        return File(File(context.cacheDir, "covers"), "$key.png")
+    }
+
+    /**
+     * Decode a cached composite PNG. Unlike [decodeFileCapped]
+     * there is NO fit-to-300×420: the composite is larger than the
+     * flat cover box by design (page block + reflection), so it is
+     * only sampled down against a generous cap.
+     */
+    private fun decodeCompositeCapped(file: File): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = CoverMath.sampleSize(bounds.outWidth, bounds.outHeight, 900, 1300)
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     private fun cacheFile(context: Context, book: BookEntry): File {
         // "fit2": v1.0.2 switched from centre-crop to aspect-fit; old
         // cropped cache entries must not be reused.
